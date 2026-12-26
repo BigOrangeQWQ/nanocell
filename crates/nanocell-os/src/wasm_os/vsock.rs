@@ -2,12 +2,67 @@
 //! shared by `kwtty` (port 1022), `9P2000.L` VFS mounts (port 564), and `kwbox cmd` host
 //! commands (port 1020).
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+thread_local! {
+    /// Per-thread IRQ coalescing depth and suppressed-IRQ counter while draining an
+    /// [`io_ring::SharedIoRing`] vsock batch. Only suppresses `raise_irq` on the thread
+    /// actively executing a ring batch so background `VsockStream` threads (e.g. `kwtty`)
+    /// never lose a wakeup.
+    static RING_IRQ_COALESCE: Cell<(u32, u64)> = const { Cell::new((0, 0)) };
+}
+
+struct RingIrqCoalesceGuard<'a> {
+    host: &'a VsockHost,
+    coalesced_sink: &'a AtomicU64,
+}
+
+impl<'a> RingIrqCoalesceGuard<'a> {
+    #[inline]
+    fn enter(host: &'a VsockHost, coalesced_sink: &'a AtomicU64) -> Self {
+        RING_IRQ_COALESCE.with(|c| {
+            let (depth, count) = c.get();
+            c.set((depth.saturating_add(1), count));
+        });
+        Self {
+            host,
+            coalesced_sink,
+        }
+    }
+}
+
+impl Drop for RingIrqCoalesceGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let flushed = RING_IRQ_COALESCE.with(|c| {
+            let (depth, count) = c.get();
+            let new_depth = depth.saturating_sub(1);
+            if new_depth == 0 {
+                c.set((0, 0));
+                count
+            } else {
+                c.set((new_depth, count));
+                0
+            }
+        });
+        if flushed > 0 {
+            self.coalesced_sink.fetch_add(flushed, Ordering::Relaxed);
+            // If host->guest replies remain unread after the batch finishes (e.g. guest `kwvsock`
+            // submitted TX-only SQEs and relies on `WASM_IRQ_VSOCK` to schedule RX), raise ONE
+            // single coalesced IRQ so N->1 coalescing never causes a lost wakeup / deadlock.
+            if self.host.rx_pending_len_fast() > 0 {
+                (self.host.raise_irq)();
+            }
+        }
+    }
+}
+
+use crate::wasm_os::io_ring;
 use crate::wasm_os::sync_util::{
     FrameQueue, WorkerPermit, Workers, condvar_wait, condvar_wait_timeout, lock_or_recover,
 };
@@ -15,6 +70,9 @@ use crate::wasm_os::sync_util::{
 pub(crate) const VSOCK_HOST_CID: u64 = 2;
 pub(crate) const VSOCK_GUEST_CID: u64 = 3;
 pub(crate) const VSOCK_HEADER_SIZE: usize = 44;
+/// Capability flag returned (> 0) by `wasm_driver_vsock_init` indicating `VsockHost` is
+/// thread-safe (`Send + Sync`) and accepts guest TX from any vCPU without bouncing to CPU 0.
+pub(crate) const VSOCK_F_ANY_CPU_TX: i32 = 1 << 0;
 
 const FIRST_HOST_PORT: u32 = 49152;
 const DEFAULT_BUF_ALLOC: u32 = 1_048_576;
@@ -76,19 +134,25 @@ impl VsockHeader {
         pkt
     }
 
+    #[inline]
+    pub(crate) fn write_header_into(&self, dst: &mut [u8], payload_len: usize) {
+        dst[0..8].copy_from_slice(&self.src_cid.to_le_bytes());
+        dst[8..16].copy_from_slice(&self.dst_cid.to_le_bytes());
+        dst[16..20].copy_from_slice(&self.src_port.to_le_bytes());
+        dst[20..24].copy_from_slice(&self.dst_port.to_le_bytes());
+        dst[24..28].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        dst[28..30].copy_from_slice(&self.pkt_type.to_le_bytes());
+        dst[30..32].copy_from_slice(&self.op.to_le_bytes());
+        dst[32..36].copy_from_slice(&self.flags.to_le_bytes());
+        dst[36..40].copy_from_slice(&self.buf_alloc.to_le_bytes());
+        dst[40..44].copy_from_slice(&self.fwd_cnt.to_le_bytes());
+    }
+
     pub(crate) fn encode_into(&self, pkt: &mut Vec<u8>, payload: &[u8]) {
         pkt.clear();
         pkt.reserve(VSOCK_HEADER_SIZE + payload.len());
-        pkt.extend_from_slice(&self.src_cid.to_le_bytes());
-        pkt.extend_from_slice(&self.dst_cid.to_le_bytes());
-        pkt.extend_from_slice(&self.src_port.to_le_bytes());
-        pkt.extend_from_slice(&self.dst_port.to_le_bytes());
-        pkt.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        pkt.extend_from_slice(&self.pkt_type.to_le_bytes());
-        pkt.extend_from_slice(&self.op.to_le_bytes());
-        pkt.extend_from_slice(&self.flags.to_le_bytes());
-        pkt.extend_from_slice(&self.buf_alloc.to_le_bytes());
-        pkt.extend_from_slice(&self.fwd_cnt.to_le_bytes());
+        pkt.resize(VSOCK_HEADER_SIZE, 0);
+        self.write_header_into(&mut pkt[..VSOCK_HEADER_SIZE], payload.len());
         pkt.extend_from_slice(payload);
     }
 }
@@ -334,9 +398,25 @@ impl VsockHost {
 
     #[inline]
     fn recycle_pkt(pool: &mut Vec<Vec<u8>>, mut pkt: Vec<u8>) {
-        if pool.len() < 16 && pkt.capacity() <= 72 * 1024 {
+        if pool.len() < 64 && pkt.capacity() <= 72 * 1024 {
             pkt.clear();
             pool.push(pkt);
+        }
+    }
+
+    #[inline]
+    fn notify_guest_irq(&self) {
+        let suppressed = RING_IRQ_COALESCE.with(|c| {
+            let (depth, count) = c.get();
+            if depth > 0 {
+                c.set((depth, count.saturating_add(1)));
+                true
+            } else {
+                false
+            }
+        });
+        if !suppressed {
+            (self.raise_irq)();
         }
     }
 
@@ -353,7 +433,7 @@ impl VsockHost {
             st.max_payload = max_payload;
             self.max_payload.store(max_payload, Ordering::Release);
         }
-        0
+        VSOCK_F_ANY_CPU_TX
     }
 
     #[allow(dead_code)]
@@ -433,9 +513,14 @@ impl VsockHost {
     }
 
     /// Pop the next host-to-guest packet, deliver its bytes directly via `write_pkt`, and
-    /// recycle the backing `Vec<u8>` into `pkt_pool` (zero `malloc`/`free` on hot 9P replies).
+    /// recycle the backing `Vec<u8>` into `pkt_pool` under a single `HostState` lock
+    /// (zero `malloc`/`free` and half the mutex traffic on hot 9P replies).
+    ///
+    /// # Contract
+    /// `write_pkt` executes while `self.state` is locked and **must not** re-enter `VsockHost`
+    /// (e.g. only copy bytes into guest linear memory via lock-free atomic/slice writes).
     pub(crate) fn driver_recv_into(&self, max: usize, write_pkt: impl FnOnce(&[u8])) -> i32 {
-        let (pkt, backlog) = {
+        let (full_len, backlog) = {
             let mut st = lock_or_recover(&self.state);
             let mut pkt = if let Some(staged) = st.staged_rx.take() {
                 staged
@@ -473,22 +558,104 @@ impl VsockHost {
             } else {
                 Vec::new()
             };
-            (pkt, backlog)
-        };
-
-        let full_len = pkt.len();
-        let n = full_len.min(max);
-        write_pkt(&pkt[..n]);
-
-        {
-            let mut st = lock_or_recover(&self.state);
+            let full_len = pkt.len();
+            let n = full_len.min(max);
+            write_pkt(&pkt[..n]);
             Self::recycle_pkt(&mut st.pkt_pool, pkt);
-        }
+            (full_len, backlog)
+        };
 
         for conn in backlog {
             self.flush_inline_conn(&conn);
         }
         full_len as i32
+    }
+
+    /// Lock-free length peek of the front host-to-guest packet (`0` when empty).
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn rx_pending_len_fast(&self) -> usize {
+        self.next_rx_len.load(Ordering::Acquire).max(0) as usize
+    }
+
+    /// Checked non-truncating host-to-guest packet dequeue for [`io_ring::IoRingVsockBackend`].
+    ///
+    /// - Returns `-io_ring::EAGAIN` immediately (zero mutex lock!) when no RX packet is queued.
+    /// - Returns `-io_ring::EMSGSIZE` WITHOUT popping or dropping the packet if its wire length
+    ///   exceeds `max_cap`.
+    /// - Otherwise pops the packet, stamps monotonic `fwd_cnt`, passes its exact bytes to
+    ///   `write_pkt`, recycles the buffer into `pkt_pool`, drains any `inline_tx_backlog`, and
+    ///   returns `pkt.len() as i32`.
+    #[allow(dead_code)]
+    pub(crate) fn driver_recv_checked_into(
+        &self,
+        max_cap: usize,
+        write_pkt: impl FnOnce(&[u8]),
+    ) -> i32 {
+        if self.next_rx_len.load(Ordering::Acquire) == 0 {
+            return -io_ring::EAGAIN;
+        }
+        let (pkt_len, backlog) = {
+            let mut st = lock_or_recover(&self.state);
+            let front_len = st
+                .staged_rx
+                .as_ref()
+                .or_else(|| st.ctrl_to_guest.front())
+                .or_else(|| st.to_guest.front())
+                .map(Vec::len);
+            let Some(len) = front_len else {
+                self.sync_rx_len(&st);
+                return -io_ring::EAGAIN;
+            };
+            if len > max_cap {
+                return -io_ring::EMSGSIZE;
+            }
+            let mut pkt = if let Some(staged) = st.staged_rx.take() {
+                staged
+            } else if let Some(ctrl) = st.ctrl_to_guest.pop_front() {
+                ctrl
+            } else {
+                let Some(data) = st.to_guest.pop_front() else {
+                    self.sync_rx_len(&st);
+                    return -io_ring::EAGAIN;
+                };
+                if st.tx_waiters == 1 {
+                    self.tx_cv.notify_one();
+                } else if st.tx_waiters > 1 {
+                    self.tx_cv.notify_all();
+                }
+                data
+            };
+            self.sync_rx_len(&st);
+            if pkt.len() >= VSOCK_HEADER_SIZE {
+                let src_port = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
+                let dst_port = u32::from_le_bytes([pkt[20], pkt[21], pkt[22], pkt[23]]);
+                let op = u16::from_le_bytes([pkt[30], pkt[31]]);
+                if matches!(op, OP_RW | OP_CREDIT_UPDATE | OP_RESPONSE | OP_SHUTDOWN)
+                    && let Some(conn) = st.conns.get(&(src_port, dst_port))
+                    && (conn.inline.is_none() || op != OP_RW)
+                {
+                    let mut c = lock_or_recover(&conn.inner);
+                    let latest_fwd = c.fwd_cnt;
+                    c.sent_fwd = latest_fwd;
+                    pkt[40..44].copy_from_slice(&latest_fwd.to_le_bytes());
+                }
+            }
+            let backlog = if !st.inline_tx_backlog.is_empty() {
+                std::mem::take(&mut st.inline_tx_backlog)
+            } else {
+                Vec::new()
+            };
+            let full_len = pkt.len();
+            write_pkt(&pkt);
+            Self::recycle_pkt(&mut st.pkt_pool, pkt);
+            (full_len, backlog)
+        };
+
+        for conn in backlog {
+            self.flush_inline_conn(&conn);
+        }
+        pkt_len as i32
     }
 
     #[cfg(test)]
@@ -501,6 +668,51 @@ impl VsockHost {
         };
         let payload = &pkt[VSOCK_HEADER_SIZE..];
         self.driver_send_from_guest(&hdr, payload.len(), |dst| {
+            dst.copy_from_slice(payload);
+        })
+    }
+
+    /// Zero-extra-copy slice ingress for callers (such as [`IoRingVsockAdapter`]) that already
+    /// hold the guest payload in a contiguous `&[u8]` slice, avoiding a redundant copy into
+    /// `InlineConnState::rx_pkt_scratch`.
+    pub(crate) fn driver_send_slice(
+        self: &Arc<Self>,
+        hdr: &[u8; VSOCK_HEADER_SIZE],
+        payload: &[u8],
+    ) -> i32 {
+        let Some(h) = VsockHeader::decode(hdr) else {
+            return 0;
+        };
+        let expected_cid = self.guest_cid.load(Ordering::Acquire);
+        if h.src_cid != expected_cid
+            || h.dst_cid != VSOCK_HOST_CID
+            || (h.len as usize) != payload.len()
+        {
+            return 0;
+        }
+        if h.pkt_type != TYPE_STREAM {
+            self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
+            return 0;
+        }
+
+        let key = (h.dst_port, h.src_port);
+        let existing = {
+            let st = lock_or_recover(&self.state);
+            st.conns.get(&key).cloned()
+        };
+        if let Some(conn) = existing {
+            if h.op == OP_REQUEST {
+                self.reset_conn(&conn);
+            } else if conn.inline.is_some() {
+                self.handle_inline_packet_slice(&conn, h, payload);
+            } else {
+                self.handle_conn_packet_with(&conn, h, payload.len(), |dst| {
+                    dst.copy_from_slice(payload);
+                });
+            }
+            return 0;
+        }
+        self.driver_send_from_guest(hdr, payload.len(), |dst| {
             dst.copy_from_slice(payload);
         })
     }
@@ -845,7 +1057,7 @@ impl VsockHost {
             st.ctrl_to_guest.push_back(pkt);
             self.sync_rx_len(&st);
         }
-        (self.raise_irq)();
+        self.notify_guest_irq();
         true
     }
 
@@ -863,7 +1075,7 @@ impl VsockHost {
             }
         };
         if queued {
-            (self.raise_irq)();
+            self.notify_guest_irq();
         }
         queued
     }
@@ -891,7 +1103,7 @@ impl VsockHost {
             let _ = st.to_guest.push(pkt);
             self.sync_rx_len(&st);
             drop(st);
-            (self.raise_irq)();
+            self.notify_guest_irq();
             return Ok(QueueOutcome::Queued);
         }
         loop {
@@ -928,7 +1140,7 @@ impl VsockHost {
                 let _ = st.to_guest.push(pkt);
                 self.sync_rx_len(&st);
                 drop(st);
-                (self.raise_irq)();
+                self.notify_guest_irq();
                 return Ok(QueueOutcome::Queued);
             }
             if deadline.is_none()
@@ -1087,11 +1299,81 @@ impl VsockHost {
         let mut need_credit_req = false;
         let mut queue_full = false;
 
-        // Fast path: `pending_tx` is empty and new reply bytes are in `reply_scratch` (99.9% of RPCs).
-        if ist.pending_tx.is_empty() && !ist.reply_scratch.is_empty() {
-            let mut pos = 0usize;
+        // Fast path: `pending_tx` is empty and new reply bytes sit in `reply_scratch[VSOCK_HEADER_SIZE..]`
+        // (99.9% of RPCs). When the whole reply fits in a single packet, stamp the 44-byte vsock
+        // header directly in-place and swap the Vec with `pkt_pool` (zero-copy handoff!).
+        let reply_len = ist.reply_scratch.len().saturating_sub(VSOCK_HEADER_SIZE);
+        if ist.pending_tx.is_empty() && reply_len > 0 {
+            let mut pos = VSOCK_HEADER_SIZE;
             let total = ist.reply_scratch.len();
-            while pos < total {
+            if reply_len <= max_payload {
+                let single_fit = {
+                    let mut c = lock_or_recover(&conn.inner);
+                    if c.state != ConnState::Established || c.peer_shut_rcv {
+                        ist.reply_scratch.clear();
+                        return (pushed_any, true);
+                    }
+                    let credit = ConnHandle::peer_credit(&c) as usize;
+                    if credit >= reply_len {
+                        c.tx_cnt = c.tx_cnt.wrapping_add(reply_len as u32);
+                        let latest_fwd = c.fwd_cnt;
+                        c.sent_fwd = latest_fwd;
+                        Some(latest_fwd)
+                    } else if credit == 0 {
+                        need_credit_req = true;
+                        None
+                    } else {
+                        None
+                    }
+                };
+                if let Some(fwd_cnt) = single_fit {
+                    let guest_cid = self.guest_cid.load(Ordering::Acquire);
+                    let hdr = VsockHeader {
+                        src_cid: VSOCK_HOST_CID,
+                        dst_cid: guest_cid,
+                        src_port: conn.local_port,
+                        dst_port: conn.remote_port,
+                        len: reply_len as u32,
+                        pkt_type: TYPE_STREAM,
+                        op: OP_RW,
+                        flags: 0,
+                        buf_alloc: DEFAULT_BUF_ALLOC,
+                        fwd_cnt,
+                    };
+                    hdr.write_header_into(&mut ist.reply_scratch[..VSOCK_HEADER_SIZE], reply_len);
+                    let queued = {
+                        let mut st = lock_or_recover(&self.state);
+                        if st.closed {
+                            ist.reply_scratch.clear();
+                            return (pushed_any, true);
+                        }
+                        if st.to_guest.can_push(total) {
+                            let replacement = st
+                                .pkt_pool
+                                .pop()
+                                .unwrap_or_else(|| Vec::with_capacity(8192));
+                            let pkt = std::mem::replace(&mut ist.reply_scratch, replacement);
+                            let _ = st.to_guest.push(pkt);
+                            self.sync_rx_len(&st);
+                            true
+                        } else {
+                            if !st.inline_tx_backlog.iter().any(|x| Arc::ptr_eq(x, conn)) {
+                                st.inline_tx_backlog.push(Arc::clone(conn));
+                            }
+                            false
+                        }
+                    };
+                    if queued {
+                        pushed_any = true;
+                        pos = total;
+                    } else {
+                        let mut c = lock_or_recover(&conn.inner);
+                        c.tx_cnt = c.tx_cnt.wrapping_sub(reply_len as u32);
+                        queue_full = true;
+                    }
+                }
+            }
+            while pos < total && !need_credit_req && !queue_full {
                 let (chunk_len, fwd_cnt) = {
                     let mut c = lock_or_recover(&conn.inner);
                     if c.state != ConnState::Established || c.peer_shut_rcv {
@@ -1154,10 +1436,10 @@ impl VsockHost {
             }
             ist.reply_scratch.clear();
         } else {
-            if !ist.reply_scratch.is_empty() {
-                ist.pending_tx.extend(&ist.reply_scratch);
-                ist.reply_scratch.clear();
+            if reply_len > 0 {
+                ist.pending_tx.extend(&ist.reply_scratch[VSOCK_HEADER_SIZE..]);
             }
+            ist.reply_scratch.clear();
             while !ist.pending_tx.is_empty() {
                 let (chunk_len, fwd_cnt) = {
                     let mut c = lock_or_recover(&conn.inner);
@@ -1228,7 +1510,7 @@ impl VsockHost {
 
         if pushed_any {
             ist.credit_req_pending = false;
-            (self.raise_irq)();
+            self.notify_guest_irq();
         }
         if need_credit_req && !queue_full && !ist.credit_req_pending {
             ist.credit_req_pending = true;
@@ -1257,6 +1539,159 @@ impl VsockHost {
         }
         if should_close {
             self.close_inline_graceful(conn);
+        }
+    }
+
+    fn handle_inline_packet_slice(&self, conn: &Arc<ConnHandle>, h: VsockHeader, payload: &[u8]) {
+        let mut send_credit_update = false;
+        let mut send_rst = false;
+        let mut forget = false;
+        let mut close_inline = false;
+        let mut run_data = false;
+
+        {
+            let mut c = lock_or_recover(&conn.inner);
+            c.peer_buf_alloc = h.buf_alloc;
+            c.peer_fwd_cnt = h.fwd_cnt;
+
+            if c.state == ConnState::Closing {
+                match h.op {
+                    OP_RST | OP_SHUTDOWN => {
+                        c.state = ConnState::Closed;
+                        forget = true;
+                        close_inline = true;
+                    }
+                    _ => {}
+                }
+            } else {
+                match h.op {
+                    OP_RW => {
+                        if c.state == ConnState::Established && !payload.is_empty() {
+                            c.rx_cnt = c.rx_cnt.wrapping_add(payload.len() as u32);
+                            c.fwd_cnt = c.fwd_cnt.wrapping_add(payload.len() as u32);
+                            run_data = true;
+                        }
+                    }
+                    OP_SHUTDOWN => {
+                        if (h.flags & SHUTDOWN_SEND) != 0 {
+                            c.peer_shut_send = true;
+                        }
+                        if (h.flags & SHUTDOWN_RCV) != 0 {
+                            c.peer_shut_rcv = true;
+                        }
+                        if c.peer_shut_send && c.peer_shut_rcv {
+                            c.state = ConnState::Closed;
+                            send_rst = true;
+                            forget = true;
+                            close_inline = true;
+                        } else if c.peer_shut_send {
+                            close_inline = true;
+                        }
+                    }
+                    OP_RST => {
+                        if !(c.peer_shut_send && (c.shut_sent & SHUTDOWN_SEND) != 0) {
+                            c.error = Some(io::ErrorKind::ConnectionReset);
+                        }
+                        c.state = ConnState::Closed;
+                        forget = true;
+                        close_inline = true;
+                    }
+                    OP_CREDIT_REQUEST => {
+                        send_credit_update = true;
+                    }
+                    OP_CREDIT_UPDATE => {}
+                    _ => {
+                        c.state = ConnState::Closed;
+                        c.error = Some(io::ErrorKind::ConnectionReset);
+                        send_rst = true;
+                        forget = true;
+                        close_inline = true;
+                    }
+                }
+            }
+        }
+
+        if run_data {
+            let mut do_reset = false;
+            let mut do_graceful_close = false;
+            let mut pushed_reply = false;
+
+            if let Some(ref m) = conn.inline {
+                let mut guard = lock_or_recover(m);
+                if let Some(ref mut ist) = *guard {
+                    ist.reply_scratch.clear();
+                    ist.reply_scratch.resize(VSOCK_HEADER_SIZE, 0);
+                    let action = ist.handler.on_data(payload, &mut ist.reply_scratch);
+                    match action {
+                        InlineAction::Continue => {
+                            let (pushed, done_close) = self.flush_inline_state(conn, ist);
+                            pushed_reply = pushed;
+                            if done_close {
+                                if let Some(mut finished) = guard.take() {
+                                    finished.handler.on_close();
+                                }
+                                do_graceful_close = true;
+                            }
+                        }
+                        InlineAction::Close => {
+                            ist.close_after_drain = true;
+                            let (pushed, done_close) = self.flush_inline_state(conn, ist);
+                            pushed_reply = pushed;
+                            if done_close {
+                                if let Some(mut finished) = guard.take() {
+                                    finished.handler.on_close();
+                                }
+                                do_graceful_close = true;
+                            }
+                        }
+                        InlineAction::Reset => {
+                            if let Some(mut finished) = guard.take() {
+                                finished.handler.on_close();
+                            }
+                            do_reset = true;
+                        }
+                    }
+                }
+            }
+
+            if do_reset {
+                self.reset_conn(conn);
+                return;
+            }
+            if do_graceful_close {
+                self.close_inline_graceful(conn);
+                return;
+            }
+            if !pushed_reply {
+                let need_update = {
+                    let c = lock_or_recover(&conn.inner);
+                    let freed = c.fwd_cnt.wrapping_sub(c.sent_fwd);
+                    c.state == ConnState::Established && freed >= DEFAULT_BUF_ALLOC / 4
+                };
+                if need_update {
+                    let _ = self.send_conn_packet(conn, OP_CREDIT_UPDATE, 0, &[]);
+                }
+            }
+            return;
+        }
+
+        if h.op == OP_CREDIT_UPDATE && !close_inline {
+            self.flush_inline_conn(conn);
+        }
+
+        if close_inline {
+            conn.close_inline();
+            if !forget && !send_rst {
+                self.close_inline_graceful(conn);
+            }
+        }
+        if forget {
+            self.forget(conn);
+        }
+        if send_rst {
+            self.send_conn_packet(conn, OP_RST, 0, &[]);
+        } else if send_credit_update {
+            self.send_conn_packet(conn, OP_CREDIT_UPDATE, 0, &[]);
         }
     }
 
@@ -1343,7 +1778,10 @@ impl VsockHost {
             if let Some(ref m) = conn.inline {
                 let mut guard = lock_or_recover(m);
                 if let Some(ref mut ist) = *guard {
+                    // Reserve the 44-byte vsock header prefix so single-packet replies can be
+                    // stamped in-place and swapped straight into `to_guest` with zero memcpy.
                     ist.reply_scratch.clear();
+                    ist.reply_scratch.resize(VSOCK_HEADER_SIZE, 0);
                     let action = if payload_len <= 4096 {
                         let mut stack_buf = [0u8; 4096];
                         read_payload(&mut stack_buf[..payload_len]);
@@ -2039,6 +2477,282 @@ impl VsockStream {
 
     pub(crate) fn reset(&self) {
         self.lease.host.reset_conn(&self.lease.conn);
+    }
+}
+
+// ==================== Lock-Free Shared I/O Ring Vsock Adapter & Transport ====================
+
+/// Atomic runtime telemetry snapshot for [`IoRingVsockAdapter`] / [`IoRingVsockTransport`].
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct IoRingVsockStats {
+    pub tx_pkts: u64,
+    pub tx_bytes: u64,
+    pub rx_pkts: u64,
+    pub rx_bytes: u64,
+    pub rx_eagain: u64,
+    pub rx_emsgsize: u64,
+    pub kicks: u64,
+    pub irqs_raised: u64,
+    pub irqs_suppressed: u64,
+    pub coalesced_host_irqs: u64,
+}
+
+/// [`io_ring::IoRingVsockBackend`] adapter bridging batched shared-memory ring TX/RX SQEs & CQEs
+/// directly into [`VsockHost`].
+#[allow(dead_code)]
+pub(crate) struct IoRingVsockAdapter {
+    host: Arc<VsockHost>,
+    tx_pkts: AtomicU64,
+    tx_bytes: AtomicU64,
+    rx_pkts: AtomicU64,
+    rx_bytes: AtomicU64,
+    rx_eagain: AtomicU64,
+    rx_emsgsize: AtomicU64,
+    kicks: AtomicU64,
+    irqs_raised: AtomicU64,
+    irqs_suppressed: AtomicU64,
+    coalesced_host_irqs: AtomicU64,
+}
+
+#[allow(dead_code)]
+impl IoRingVsockAdapter {
+    pub(crate) fn new(host: Arc<VsockHost>) -> Self {
+        Self {
+            host,
+            tx_pkts: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            rx_pkts: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+            rx_eagain: AtomicU64::new(0),
+            rx_emsgsize: AtomicU64::new(0),
+            kicks: AtomicU64::new(0),
+            irqs_raised: AtomicU64::new(0),
+            irqs_suppressed: AtomicU64::new(0),
+            coalesced_host_irqs: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn host(&self) -> &Arc<VsockHost> {
+        &self.host
+    }
+
+    /// Drain up to `max_batch` vsock TX/RX SQEs in one-shot `kick()` mode, coalescing
+    /// per-packet host vsock IRQs on the draining thread across the entire batch.
+    pub(crate) fn drain_ring(
+        &self,
+        ring: &io_ring::SharedIoRing<'_>,
+        max_batch: u32,
+    ) -> io_ring::KickReport {
+        self.kicks.fetch_add(1, Ordering::Relaxed);
+        let _coalesce = RingIrqCoalesceGuard::enter(&self.host, &self.coalesced_host_irqs);
+        let report = ring.drain_vsock_batch(self, max_batch);
+        drop(_coalesce);
+        self.record_report(report);
+        report
+    }
+
+    /// Drain up to `max_batch` vsock TX/RX SQEs while the caller holds `RING_F_HOST_POLLING`
+    /// across continuous polling iterations (suppressing guest kicks and coalescing per-packet
+    /// host vsock IRQs with zero flag churn).
+    pub(crate) fn drain_ring_polling(
+        &self,
+        ring: &io_ring::SharedIoRing<'_>,
+        max_batch: u32,
+    ) -> io_ring::KickReport {
+        let _coalesce = RingIrqCoalesceGuard::enter(&self.host, &self.coalesced_host_irqs);
+        let report = ring.drain_vsock_batch_with_mode(self, max_batch, false);
+        drop(_coalesce);
+        self.record_report(report);
+        report
+    }
+
+    #[inline]
+    fn record_report(&self, report: io_ring::KickReport) {
+        if report.posted_cqes > 0 {
+            if report.need_guest_irq {
+                self.irqs_raised.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.irqs_suppressed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Snapshot current vsock I/O ring adapter telemetry.
+    pub(crate) fn stats(&self) -> IoRingVsockStats {
+        IoRingVsockStats {
+            tx_pkts: self.tx_pkts.load(Ordering::Relaxed),
+            tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
+            rx_pkts: self.rx_pkts.load(Ordering::Relaxed),
+            rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
+            rx_eagain: self.rx_eagain.load(Ordering::Relaxed),
+            rx_emsgsize: self.rx_emsgsize.load(Ordering::Relaxed),
+            kicks: self.kicks.load(Ordering::Relaxed),
+            irqs_raised: self.irqs_raised.load(Ordering::Relaxed),
+            irqs_suppressed: self.irqs_suppressed.load(Ordering::Relaxed),
+            coalesced_host_irqs: self.coalesced_host_irqs.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl io_ring::IoRingVsockBackend for IoRingVsockAdapter {
+    fn send_pkt(
+        &self,
+        dev_id: u16,
+        hdr: &[u8; io_ring::IO_RING_VSOCK_HDR_BYTES],
+        payload: &[u8],
+    ) -> i32 {
+        if dev_id != 0 {
+            return -io_ring::ENODEV;
+        }
+        let rc = self.host.driver_send_slice(hdr, payload);
+        if rc == 0 {
+            self.tx_pkts.fetch_add(1, Ordering::Relaxed);
+            self.tx_bytes.fetch_add(
+                (VSOCK_HEADER_SIZE + payload.len()) as u64,
+                Ordering::Relaxed,
+            );
+        }
+        rc
+    }
+
+    #[inline]
+    fn rx_pending_len(&self, dev_id: u16) -> usize {
+        if dev_id != 0 {
+            return 0;
+        }
+        self.host.rx_pending_len_fast()
+    }
+
+    fn recv_pkt_into(
+        &self,
+        dev_id: u16,
+        max_cap: usize,
+        write: &mut dyn FnMut(&[u8]),
+    ) -> i32 {
+        if dev_id != 0 {
+            return -io_ring::ENODEV;
+        }
+        let rc = self.host.driver_recv_checked_into(max_cap, |pkt| write(pkt));
+        if rc > 0 {
+            self.rx_pkts.fetch_add(1, Ordering::Relaxed);
+            self.rx_bytes.fetch_add(rc as u64, Ordering::Relaxed);
+        } else if rc == -io_ring::EAGAIN {
+            self.rx_eagain.fetch_add(1, Ordering::Relaxed);
+        } else if rc == -io_ring::EMSGSIZE {
+            self.rx_emsgsize.fetch_add(1, Ordering::Relaxed);
+        }
+        rc
+    }
+}
+
+#[allow(dead_code)]
+struct DrainScopeGuard<'a>(&'a AtomicBool);
+
+impl Drop for DrainScopeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Composable vsock shared-memory I/O ring transport combining [`VsockHost`],
+/// [`IoRingVsockAdapter`], and coalesced IRQ suppression (`99%+` fewer guest IRQs under load).
+#[allow(dead_code)]
+pub(crate) struct IoRingVsockTransport {
+    adapter: IoRingVsockAdapter,
+    raise_irq: RaiseIrqFn,
+    in_ring_drain: Arc<AtomicBool>,
+    coalesced_host_irqs: Arc<AtomicU64>,
+    max_batch: u32,
+}
+
+#[allow(dead_code)]
+impl IoRingVsockTransport {
+    /// Construct a new [`VsockHost`] paired with an [`IoRingVsockAdapter`] whose internal
+    /// packet-arrival IRQs are coalesced during ring batch drains so guest IRQs fire strictly
+    /// when `KickReport.need_guest_irq` demands a wakeup.
+    pub(crate) fn new(raise_irq: RaiseIrqFn) -> Self {
+        let in_ring_drain = Arc::new(AtomicBool::new(false));
+        let coalesced_host_irqs = Arc::new(AtomicU64::new(0));
+        let in_drain_cb = Arc::clone(&in_ring_drain);
+        let coalesced_cb = Arc::clone(&coalesced_host_irqs);
+        let irq_cb = Arc::clone(&raise_irq);
+        let host = VsockHost::new(Arc::new(move || {
+            if in_drain_cb.load(Ordering::Acquire) {
+                coalesced_cb.fetch_add(1, Ordering::Relaxed);
+            } else {
+                (irq_cb)();
+            }
+        }));
+        Self {
+            adapter: IoRingVsockAdapter::new(host),
+            raise_irq,
+            in_ring_drain,
+            coalesced_host_irqs,
+            max_batch: io_ring::IO_RING_MAX_BATCH,
+        }
+    }
+
+    /// Wrap an existing [`Arc<VsockHost>`] as an [`IoRingVsockTransport`].
+    pub(crate) fn from_host(host: Arc<VsockHost>, raise_irq: RaiseIrqFn) -> Self {
+        Self {
+            adapter: IoRingVsockAdapter::new(host),
+            raise_irq,
+            in_ring_drain: Arc::new(AtomicBool::new(false)),
+            coalesced_host_irqs: Arc::new(AtomicU64::new(0)),
+            max_batch: io_ring::IO_RING_MAX_BATCH,
+        }
+    }
+
+    pub(crate) fn with_max_batch(mut self, max_batch: u32) -> Self {
+        self.max_batch = max_batch.clamp(1, io_ring::IO_RING_MAX_CAP);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn host(&self) -> &Arc<VsockHost> {
+        self.adapter.host()
+    }
+
+    #[inline]
+    pub(crate) fn adapter(&self) -> &IoRingVsockAdapter {
+        &self.adapter
+    }
+
+    /// Handle a guest `wasm_io_ring_kick()`: drains TX and RX SQEs directly through [`VsockHost`],
+    /// suppressing per-packet host IRQs during the batch and firing `raise_irq` at most once when
+    /// `report.need_guest_irq` is `true`.
+    pub(crate) fn handle_kick(&self, ring: &io_ring::SharedIoRing<'_>) -> io_ring::KickReport {
+        self.in_ring_drain.store(true, Ordering::Release);
+        let _guard = DrainScopeGuard(&self.in_ring_drain);
+        let report = self.adapter.drain_ring(ring, self.max_batch);
+        drop(_guard);
+        if report.need_guest_irq {
+            (self.raise_irq)();
+        }
+        report
+    }
+
+    /// Execute one host-polling drain step while `RING_F_HOST_POLLING` is active.
+    pub(crate) fn poll_once(&self, ring: &io_ring::SharedIoRing<'_>) -> io_ring::KickReport {
+        self.in_ring_drain.store(true, Ordering::Release);
+        let _guard = DrainScopeGuard(&self.in_ring_drain);
+        let report = self.adapter.drain_ring_polling(ring, self.max_batch);
+        drop(_guard);
+        if report.need_guest_irq {
+            (self.raise_irq)();
+        }
+        report
+    }
+
+    /// Snapshot combined vsock I/O ring + coalesced host IRQ statistics.
+    pub(crate) fn stats(&self) -> IoRingVsockStats {
+        let mut st = self.adapter.stats();
+        st.coalesced_host_irqs = st
+            .coalesced_host_irqs
+            .saturating_add(self.coalesced_host_irqs.load(Ordering::Relaxed));
+        st
     }
 }
 
@@ -2769,6 +3483,880 @@ mod tests {
         assert_eq!(h2.op, OP_RST);
         assert_eq!(h2.len, 0);
 
+        host.shutdown();
+    }
+
+    #[test]
+    fn driver_init_advertises_any_cpu_tx_flag() {
+        let host = VsockHost::new(Arc::new(|| {}));
+        let caps = host.driver_init(3, 65_536);
+        assert!(caps > 0);
+        assert_ne!(caps & VSOCK_F_ANY_CPU_TX, 0);
+        host.shutdown();
+    }
+
+    #[test]
+    fn io_ring_vsock_adapter_roundtrip_byte_exact_streaming_and_emsgsize() {
+        use std::sync::atomic::AtomicU8;
+
+        struct XorEchoInlineHandler;
+        impl InlineVsockHandler for XorEchoInlineHandler {
+            fn on_data(&mut self, payload: &[u8], out_reply: &mut Vec<u8>) -> InlineAction {
+                out_reply.extend(payload.iter().map(|&b| b ^ 0x5A));
+                InlineAction::Continue
+            }
+            fn on_close(&mut self) {}
+        }
+
+        #[repr(align(128))]
+        struct AlignedPage([AtomicU8; 4096]);
+        let pages: Vec<AlignedPage> = (0..128)
+            .map(|_| AlignedPage(std::array::from_fn(|_| AtomicU8::new(0))))
+            .collect();
+        // SAFETY: `AlignedPage` is `#[repr(align(128))]` wrapping `[AtomicU8; 4096]`.
+        let mem: &[AtomicU8] = unsafe {
+            std::slice::from_raw_parts(pages[0].0.as_ptr(), pages.len() * 4096)
+        };
+        let ring_base = 4096usize;
+        let tx_base = 32_768usize;
+        let rx_base = 131_072usize;
+
+        let ring = io_ring::SharedIoRing::init_in_place(
+            mem,
+            ring_base,
+            64,
+            64,
+            io_ring::IO_RING_F_VSOCK | io_ring::IO_RING_F_IRQ_SUPPRESS,
+        )
+        .unwrap();
+        let mut guest = io_ring::GuestIoRing::attach(mem, ring_base).unwrap();
+
+        let irqs = Arc::new(AtomicU64::new(0));
+        let irqs_c = Arc::clone(&irqs);
+        let transport = IoRingVsockTransport::new(Arc::new(move || {
+            irqs_c.fetch_add(1, Ordering::Relaxed);
+        }));
+        transport.host().driver_init(3, 65_536);
+        transport
+            .host()
+            .listen_inline_with_limit(564, 4, || Some(Box::new(XorEchoInlineHandler)));
+
+        // 1. Connect via OP_REQUEST + receive OP_RESPONSE in a single batched kick!
+        let base_hdr = VsockHeader {
+            src_cid: VSOCK_GUEST_CID,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 41_000,
+            dst_port: 564,
+            len: 0,
+            pkt_type: TYPE_STREAM,
+            op: OP_REQUEST,
+            flags: 0,
+            buf_alloc: DEFAULT_BUF_ALLOC,
+            fwd_cnt: 0,
+        };
+        let req_pkt = base_hdr.encode(&[]);
+        ring.memory().write_bytes(tx_base, &req_pkt);
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_VSOCK_TX_PKT,
+            flags: 0,
+            dev_id: 0,
+            len: req_pkt.len() as u32,
+            user_data: 1,
+            guest_addr: tx_base as u64,
+            offset_or_port: 0,
+        }));
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_VSOCK_RX_BUF,
+            flags: 0,
+            dev_id: 0,
+            len: 128,
+            user_data: 2,
+            guest_addr: rx_base as u64,
+            offset_or_port: 0,
+        }));
+        guest.disarm_irq();
+        assert!(guest.submit_need_kick());
+        let rep = transport.handle_kick(&ring);
+        assert_eq!(rep.drained, 2);
+        assert!(!rep.need_guest_irq);
+        assert_eq!(irqs.load(Ordering::Relaxed), 0);
+
+        let mut cqes = [io_ring::IoCqe::default(); 64];
+        assert_eq!(guest.drain_cqes(&mut cqes), 2);
+        assert_eq!(cqes[0].res, VSOCK_HEADER_SIZE as i32);
+        assert_eq!(cqes[1].res, VSOCK_HEADER_SIZE as i32);
+        let mut resp_bytes = [0u8; VSOCK_HEADER_SIZE];
+        ring.memory().read_bytes(rx_base, &mut resp_bytes);
+        assert_eq!(VsockHeader::decode(&resp_bytes).unwrap().op, OP_RESPONSE);
+
+        // 2. Send 2 packets (256 B payload each) and test undersized RX buf (-EMSGSIZE preserves
+        //    packet) followed by full RX receives (checking CQE_F_MORE + byte-exact XOR echo).
+        let payload_a: Vec<u8> = (0usize..256).map(|i| (i.wrapping_mul(7)) as u8).collect();
+        let payload_b: Vec<u8> = (0usize..256).map(|i| (i.wrapping_mul(13) ^ 0xFF) as u8).collect();
+        let rw_hdr = VsockHeader { op: OP_RW, ..base_hdr };
+        let pkt_a = rw_hdr.encode(&payload_a);
+        let pkt_b = rw_hdr.encode(&payload_b);
+        ring.memory().write_bytes(tx_base, &pkt_a);
+        ring.memory().write_bytes(tx_base + 1024, &pkt_b);
+
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_VSOCK_TX_PKT,
+            flags: 0,
+            dev_id: 0,
+            len: pkt_a.len() as u32,
+            user_data: 10,
+            guest_addr: tx_base as u64,
+            offset_or_port: 0,
+        }));
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_VSOCK_TX_PKT,
+            flags: 0,
+            dev_id: 0,
+            len: pkt_b.len() as u32,
+            user_data: 11,
+            guest_addr: (tx_base + 1024) as u64,
+            offset_or_port: 0,
+        }));
+        // Undersized RX buf (64 B < 300 B) -> must return -EMSGSIZE WITHOUT dropping pkt_a!
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_VSOCK_RX_BUF,
+            flags: 0,
+            dev_id: 0,
+            len: 64,
+            user_data: 12,
+            guest_addr: rx_base as u64,
+            offset_or_port: 0,
+        }));
+        // Properly sized RX bufs receive pkt_a (with CQE_F_MORE) then pkt_b (no CQE_F_MORE).
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_VSOCK_RX_BUF,
+            flags: 0,
+            dev_id: 0,
+            len: 512,
+            user_data: 13,
+            guest_addr: rx_base as u64,
+            offset_or_port: 0,
+        }));
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_VSOCK_RX_BUF,
+            flags: 0,
+            dev_id: 0,
+            len: 512,
+            user_data: 14,
+            guest_addr: (rx_base + 512) as u64,
+            offset_or_port: 0,
+        }));
+        // Extra RX buf on empty queue -> -EAGAIN
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_VSOCK_RX_BUF,
+            flags: 0,
+            dev_id: 0,
+            len: 512,
+            user_data: 15,
+            guest_addr: (rx_base + 1024) as u64,
+            offset_or_port: 0,
+        }));
+
+        let _ = guest.submit_need_kick();
+        let rep2 = transport.handle_kick(&ring);
+        assert_eq!(rep2.drained, 6);
+        assert_eq!(guest.drain_cqes(&mut cqes), 6);
+        assert_eq!(cqes[0].res, pkt_a.len() as i32);
+        assert_eq!(cqes[1].res, pkt_b.len() as i32);
+        assert_eq!(cqes[2].res, -io_ring::EMSGSIZE);
+        assert_eq!(cqes[3].res, pkt_a.len() as i32);
+        assert_ne!(cqes[3].flags & io_ring::CQE_F_MORE, 0);
+        assert_eq!(cqes[4].res, pkt_b.len() as i32);
+        assert_eq!(cqes[4].flags & io_ring::CQE_F_MORE, 0);
+        assert_eq!(cqes[5].res, -io_ring::EAGAIN);
+
+        let mut rx_a = vec![0u8; pkt_a.len()];
+        let mut rx_b = vec![0u8; pkt_b.len()];
+        ring.memory().read_bytes(rx_base, &mut rx_a);
+        ring.memory().read_bytes(rx_base + 512, &mut rx_b);
+        let expected_a: Vec<u8> = payload_a.iter().map(|&b| b ^ 0x5A).collect();
+        let expected_b: Vec<u8> = payload_b.iter().map(|&b| b ^ 0x5A).collect();
+        assert_eq!(&rx_a[VSOCK_HEADER_SIZE..], expected_a.as_slice());
+        assert_eq!(&rx_b[VSOCK_HEADER_SIZE..], expected_b.as_slice());
+
+        // 3. Stream 256 KiB in 4 KiB frames in batched TX+RX kicks with credit updates.
+        let total_stream_bytes = 256 * 1024usize;
+        let chunk_size = 4096usize;
+        let num_chunks = total_stream_bytes / chunk_size;
+        let mut fwd_cnt = (payload_a.len() + payload_b.len()) as u32;
+        let mut rx_accum = Vec::with_capacity(total_stream_bytes);
+        let mut tx_accum = Vec::with_capacity(total_stream_bytes);
+        for chunk_idx in 0..num_chunks {
+            let chunk: Vec<u8> = (0..chunk_size)
+                .map(|j| ((chunk_idx * 31 + j * 17) & 0xFF) as u8)
+                .collect();
+            tx_accum.extend_from_slice(&chunk);
+            let h = VsockHeader {
+                op: OP_RW,
+                fwd_cnt,
+                ..base_hdr
+            };
+            let pkt = h.encode(&chunk);
+            ring.memory().write_bytes(tx_base, &pkt);
+            assert!(guest.try_stage_sqe(io_ring::IoSqe {
+                opcode: io_ring::OP_VSOCK_TX_PKT,
+                flags: 0,
+                dev_id: 0,
+                len: pkt.len() as u32,
+                user_data: 100 + chunk_idx as u64,
+                guest_addr: tx_base as u64,
+                offset_or_port: 0,
+            }));
+            assert!(guest.try_stage_sqe(io_ring::IoSqe {
+                opcode: io_ring::OP_VSOCK_RX_BUF,
+                flags: 0,
+                dev_id: 0,
+                len: (VSOCK_HEADER_SIZE + chunk_size) as u32,
+                user_data: 1000 + chunk_idx as u64,
+                guest_addr: rx_base as u64,
+                offset_or_port: 0,
+            }));
+            let _ = guest.submit_need_kick();
+            let r = transport.handle_kick(&ring);
+            assert_eq!(r.drained, 2);
+            assert_eq!(guest.drain_cqes(&mut cqes), 2);
+            assert_eq!(cqes[1].res, (VSOCK_HEADER_SIZE + chunk_size) as i32);
+            let mut got = vec![0u8; VSOCK_HEADER_SIZE + chunk_size];
+            ring.memory().read_bytes(rx_base, &mut got);
+            rx_accum.extend_from_slice(&got[VSOCK_HEADER_SIZE..]);
+            fwd_cnt = fwd_cnt.wrapping_add(chunk_size as u32);
+        }
+        let expected_stream: Vec<u8> = tx_accum.iter().map(|&b| b ^ 0x5A).collect();
+        assert_eq!(rx_accum, expected_stream);
+
+        let st = transport.stats();
+        assert_eq!(st.rx_emsgsize, 1);
+        assert_eq!(st.rx_eagain, 1);
+        assert!(st.coalesced_host_irqs >= (num_chunks as u64 + 2));
+        assert_eq!(irqs.load(Ordering::Relaxed), 0);
+        transport.host().shutdown();
+    }
+
+    #[test]
+    fn io_ring_vsock_multithread_streaming_zero_lost_wakeups_and_99pct_irq_suppression() {
+        use std::sync::atomic::AtomicU8;
+
+        struct EchoHandler;
+        impl InlineVsockHandler for EchoHandler {
+            fn on_data(&mut self, payload: &[u8], out_reply: &mut Vec<u8>) -> InlineAction {
+                out_reply.extend_from_slice(payload);
+                InlineAction::Continue
+            }
+            fn on_close(&mut self) {}
+        }
+
+        const NUM_MESSAGES: usize = 2048;
+        const PAYLOAD_BYTES: usize = 512;
+        const PKT_BYTES: usize = VSOCK_HEADER_SIZE + PAYLOAD_BYTES;
+        const SLOT_STRIDE: usize = 1024;
+        const RING_CAP: u32 = 128;
+
+        #[repr(align(128))]
+        struct AlignedPage([AtomicU8; 4096]);
+        struct SharedPages(Vec<AlignedPage>);
+        impl SharedPages {
+            fn new(num_pages: usize) -> Self {
+                Self(
+                    (0..num_pages)
+                        .map(|_| AlignedPage(std::array::from_fn(|_| AtomicU8::new(0))))
+                        .collect(),
+                )
+            }
+            fn as_slice(&self) -> &[AtomicU8] {
+                // SAFETY: `AlignedPage` is `#[repr(align(128))]` wrapping `[AtomicU8; 4096]`.
+                unsafe { std::slice::from_raw_parts(self.0[0].0.as_ptr(), self.0.len() * 4096) }
+            }
+        }
+        let mem = Arc::new(SharedPages::new(128));
+        let ring_base = 4096usize;
+        let tx_arena = 32_768usize;
+        let rx_arena = tx_arena + (RING_CAP as usize) * SLOT_STRIDE;
+
+        let _ = io_ring::SharedIoRing::init_in_place(
+            mem.as_slice(),
+            ring_base,
+            RING_CAP,
+            RING_CAP,
+            io_ring::IO_RING_F_VSOCK | io_ring::IO_RING_F_IRQ_SUPPRESS,
+        )
+        .unwrap();
+
+        let guest_wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let host_wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let guest_irqs = Arc::new(AtomicU64::new(0));
+
+        let guest_wake_irq = Arc::clone(&guest_wake);
+        let guest_irqs_cb = Arc::clone(&guest_irqs);
+        let transport = Arc::new(IoRingVsockTransport::new(Arc::new(move || {
+            guest_irqs_cb.fetch_add(1, Ordering::Relaxed);
+            let (lock, cv) = &*guest_wake_irq;
+            let mut g = lock.lock().unwrap();
+            *g = true;
+            cv.notify_one();
+        })));
+        transport.host().driver_init(3, 65_536);
+        transport
+            .host()
+            .listen_inline_with_limit(564, 4, || Some(Box::new(EchoHandler)));
+
+        // Host polling thread draining the shared vsock I/O ring continuously.
+        let mem_host = Arc::clone(&mem);
+        let transport_host = Arc::clone(&transport);
+        let host_wake_t = Arc::clone(&host_wake);
+        let done_host = Arc::clone(&done);
+        let host_thread = std::thread::spawn(move || {
+            let ring = io_ring::SharedIoRing::attach(mem_host.as_slice(), ring_base).unwrap();
+            let mut empty_spins = 0u32;
+            ring.set_host_polling(true);
+            loop {
+                let rep = transport_host.poll_once(&ring);
+                if rep.drained > 0 {
+                    empty_spins = 0;
+                    continue;
+                }
+                empty_spins += 1;
+                if empty_spins < 200 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                if ring.leave_host_polling_has_pending() {
+                    ring.set_host_polling(true);
+                    empty_spins = 0;
+                    continue;
+                }
+                if done_host.load(Ordering::Acquire) {
+                    break;
+                }
+                let (lock, cv) = &*host_wake_t;
+                let mut g = lock.lock().unwrap();
+                while !*g && !done_host.load(Ordering::Acquire) {
+                    let (ng, _) = cv.wait_timeout(g, Duration::from_millis(1)).unwrap();
+                    g = ng;
+                    if ring.leave_host_polling_has_pending() {
+                        break;
+                    }
+                }
+                *g = false;
+                drop(g);
+                ring.set_host_polling(true);
+                empty_spins = 0;
+            }
+            ring.set_host_polling(false);
+        });
+
+        let mut guest = io_ring::GuestIoRing::attach(mem.as_slice(), ring_base).unwrap();
+        let view = io_ring::GuestMemoryView::new(mem.as_slice());
+        let base_hdr = VsockHeader {
+            src_cid: VSOCK_GUEST_CID,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 42_000,
+            dst_port: 564,
+            len: 0,
+            pkt_type: TYPE_STREAM,
+            op: OP_REQUEST,
+            flags: 0,
+            buf_alloc: DEFAULT_BUF_ALLOC,
+            fwd_cnt: 0,
+        };
+
+        let kick_host = |host_wake: &(Mutex<bool>, Condvar)| {
+            let (lock, cv) = host_wake;
+            let mut g = lock.lock().unwrap();
+            *g = true;
+            cv.notify_one();
+        };
+
+        let mut cqe_buf = [io_ring::IoCqe::default(); 64];
+
+        // Handshake OP_REQUEST -> OP_RESPONSE through the live threaded ring.
+        let req_pkt = base_hdr.encode(&[]);
+        view.write_bytes(tx_arena, &req_pkt);
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_VSOCK_TX_PKT,
+            flags: 0,
+            dev_id: 0,
+            len: req_pkt.len() as u32,
+            user_data: 1,
+            guest_addr: tx_arena as u64,
+            offset_or_port: 0,
+        }));
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_VSOCK_RX_BUF,
+            flags: 0,
+            dev_id: 0,
+            len: 128,
+            user_data: 2,
+            guest_addr: rx_arena as u64,
+            offset_or_port: 0,
+        }));
+        if guest.submit_need_kick() {
+            kick_host(&host_wake);
+        }
+        let mut hs_got = 0usize;
+        let hs_deadline = Instant::now() + Duration::from_secs(3);
+        while hs_got < 2 {
+            assert!(Instant::now() < hs_deadline, "vsock ring handshake timed out");
+            let n = guest.drain_cqes(&mut cqe_buf);
+            hs_got += n;
+            if n == 0 && guest.arm_irq_and_recheck() {
+                let (lock, cv) = &*guest_wake;
+                let mut g = lock.lock().unwrap();
+                if !*g {
+                    let (ng, _) = cv.wait_timeout(g, Duration::from_millis(5)).unwrap();
+                    g = ng;
+                }
+                *g = false;
+                guest.disarm_irq();
+            }
+        }
+        let mut resp = [0u8; VSOCK_HEADER_SIZE];
+        view.read_bytes(rx_arena, &mut resp);
+        assert_eq!(VsockHeader::decode(&resp).unwrap().op, OP_RESPONSE);
+
+        // Stream NUM_MESSAGES = 2,048 round-trip frames (4,096 TX+RX SQEs, 1 MiB byte-exact!).
+        let started = Instant::now();
+        let mut sent = 0usize;
+        let mut verified = 0usize;
+        let mut fwd_cnt = 0u32;
+        let mut tx_pkt_buf = vec![0u8; PKT_BYTES];
+        let mut rx_pkt_buf = vec![0u8; PKT_BYTES];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        guest.disarm_irq();
+
+        while verified < NUM_MESSAGES {
+            assert!(
+                Instant::now() < deadline,
+                "lost wakeup in multithread vsock ring (sent={sent}, verified={verified})"
+            );
+            // Stage up to 16 TX+RX pairs (32 SQEs) at a time while keeping in-flight <= 32 slots.
+            let mut staged = 0usize;
+            while sent < NUM_MESSAGES && (sent - verified) < 32 && staged < 16 {
+                let seq = sent;
+                let slot = seq % (RING_CAP as usize);
+                let tx_addr = tx_arena + slot * SLOT_STRIDE;
+                let rx_addr = rx_arena + slot * SLOT_STRIDE;
+
+                let h = VsockHeader {
+                    op: OP_RW,
+                    fwd_cnt,
+                    ..base_hdr
+                };
+                h.write_header_into(&mut tx_pkt_buf[..VSOCK_HEADER_SIZE], PAYLOAD_BYTES);
+                for (j, byte) in tx_pkt_buf[VSOCK_HEADER_SIZE..].iter_mut().enumerate() {
+                    *byte = ((seq.wrapping_mul(37).wrapping_add(j.wrapping_mul(13))) & 0xFF) as u8;
+                }
+                view.write_bytes(tx_addr, &tx_pkt_buf);
+
+                if !guest.try_stage_sqe(io_ring::IoSqe {
+                    opcode: io_ring::OP_VSOCK_TX_PKT,
+                    flags: 0,
+                    dev_id: 0,
+                    len: PKT_BYTES as u32,
+                    user_data: (seq as u64) << 1, // even = TX
+                    guest_addr: tx_addr as u64,
+                    offset_or_port: 0,
+                }) {
+                    break;
+                }
+                assert!(guest.try_stage_sqe(io_ring::IoSqe {
+                    opcode: io_ring::OP_VSOCK_RX_BUF,
+                    flags: 0,
+                    dev_id: 0,
+                    len: PKT_BYTES as u32,
+                    user_data: ((seq as u64) << 1) | 1, // odd = RX
+                    guest_addr: rx_addr as u64,
+                    offset_or_port: 0,
+                }));
+                sent += 1;
+                staged += 1;
+            }
+
+            if staged > 0 && guest.submit_need_kick() {
+                kick_host(&host_wake);
+            }
+
+            let n = guest.drain_cqes(&mut cqe_buf);
+            if n > 0 {
+                for cqe in &cqe_buf[..n] {
+                    assert_eq!(cqe.res, PKT_BYTES as i32, "unexpected vsock CQE {:?}", cqe);
+                    if (cqe.user_data & 1) == 1 {
+                        let seq = (cqe.user_data >> 1) as usize;
+                        assert_eq!(seq, verified, "out-of-order RX completion");
+                        let slot = seq % (RING_CAP as usize);
+                        let rx_addr = rx_arena + slot * SLOT_STRIDE;
+                        view.read_bytes(rx_addr, &mut rx_pkt_buf);
+                        let hdr = VsockHeader::decode(&rx_pkt_buf).unwrap();
+                        assert_eq!(hdr.op, OP_RW);
+                        assert_eq!(hdr.len as usize, PAYLOAD_BYTES);
+                        for (j, &byte) in rx_pkt_buf[VSOCK_HEADER_SIZE..].iter().enumerate() {
+                            let exp =
+                                ((seq.wrapping_mul(37).wrapping_add(j.wrapping_mul(13))) & 0xFF)
+                                    as u8;
+                            assert_eq!(byte, exp, "byte mismatch at seq={seq} off={j}");
+                        }
+                        fwd_cnt = fwd_cnt.wrapping_add(PAYLOAD_BYTES as u32);
+                        verified += 1;
+                    }
+                }
+            } else if sent == NUM_MESSAGES && guest.arm_irq_and_recheck() {
+                let (lock, cv) = &*guest_wake;
+                let mut g = lock.lock().unwrap();
+                if !*g {
+                    let (ng, _) = cv.wait_timeout(g, Duration::from_millis(5)).unwrap();
+                    g = ng;
+                }
+                *g = false;
+                guest.disarm_irq();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        let elapsed = started.elapsed();
+
+        done.store(true, Ordering::Release);
+        kick_host(&host_wake);
+        host_thread.join().unwrap();
+
+        let ring = io_ring::SharedIoRing::attach(mem.as_slice(), ring_base).unwrap();
+        let rst = ring.stats();
+        let tst = transport.stats();
+        let total_sqes = (NUM_MESSAGES * 2 + 2) as u64;
+        let irqs_fired = guest_irqs.load(Ordering::Relaxed);
+        let irq_suppression_pct = 100.0 * (1.0 - (irqs_fired as f64 / total_sqes as f64));
+        let kick_suppression_pct =
+            100.0 * (1.0 - (f64::from(rst.sq_kicks) / total_sqes as f64));
+
+        assert_eq!(tst.tx_pkts, (NUM_MESSAGES + 1) as u64);
+        assert_eq!(tst.rx_pkts, (NUM_MESSAGES + 1) as u64);
+        assert!(
+            irq_suppression_pct >= 99.0,
+            "expected >= 99% IRQ suppression, got {irq_suppression_pct:.2}% (irqs={irqs_fired}/{total_sqes})"
+        );
+        assert!(
+            kick_suppression_pct >= 95.0,
+            "expected >= 95% kick suppression, got {kick_suppression_pct:.2}% (kicks={}/{total_sqes})",
+            rst.sq_kicks
+        );
+
+        let mb_per_s = ((NUM_MESSAGES * PAYLOAD_BYTES * 2) as f64) / elapsed.as_secs_f64() / 1e6;
+        eprintln!(
+            "[io_ring vsock multithread] msgs={NUM_MESSAGES} ({total_sqes} SQEs) elapsed={:.2}ms throughput={mb_per_s:.1} MB/s kicks={}/{total_sqes} ({kick_suppression_pct:.2}% suppressed) irqs={irqs_fired}/{total_sqes} ({irq_suppression_pct:.2}% suppressed) coalesced_host_irqs={}",
+            elapsed.as_secs_f64() * 1e3,
+            rst.sq_kicks,
+            tst.coalesced_host_irqs
+        );
+
+        transport.host().shutdown();
+    }
+
+    #[test]
+    fn io_ring_vsock_adapter_drains_64_pkt_9p_batch_with_coalesced_irq_and_zero_drops() {
+        use std::sync::atomic::AtomicU8;
+
+        struct FramingEchoHandler {
+            rx_buf: Vec<u8>,
+        }
+        impl InlineVsockHandler for FramingEchoHandler {
+            fn on_data(&mut self, payload: &[u8], out_reply: &mut Vec<u8>) -> InlineAction {
+                self.rx_buf.extend_from_slice(payload);
+                while self.rx_buf.len() >= 4 {
+                    let len = u32::from_le_bytes(self.rx_buf[0..4].try_into().unwrap()) as usize;
+                    if self.rx_buf.len() < len {
+                        break;
+                    }
+                    out_reply.extend_from_slice(&self.rx_buf[..len]);
+                    self.rx_buf.drain(..len);
+                }
+                InlineAction::Continue
+            }
+            fn on_close(&mut self) {}
+        }
+
+        #[repr(align(128))]
+        struct AlignedPage([AtomicU8; 4096]);
+        let pages: Vec<AlignedPage> = (0..128)
+            .map(|_| AlignedPage(std::array::from_fn(|_| AtomicU8::new(0))))
+            .collect();
+        // SAFETY: `AlignedPage` is `#[repr(align(128))]` wrapping `[AtomicU8; 4096]`.
+        let mem: &[AtomicU8] =
+            unsafe { std::slice::from_raw_parts(pages[0].0.as_ptr(), pages.len() * 4096) };
+        let ring_base = 4096usize;
+        let tx_base = 32_768usize;
+        let rx_base = 196_608usize;
+
+        let ring = io_ring::SharedIoRing::init_in_place(
+            mem,
+            ring_base,
+            128,
+            128,
+            io_ring::IO_RING_F_VSOCK | io_ring::IO_RING_F_IRQ_SUPPRESS,
+        )
+        .unwrap();
+        let mut guest = io_ring::GuestIoRing::attach(mem, ring_base).unwrap();
+
+        let legacy_irqs = Arc::new(AtomicU64::new(0));
+        let legacy_irqs_c = Arc::clone(&legacy_irqs);
+        let host = VsockHost::new(Arc::new(move || {
+            legacy_irqs_c.fetch_add(1, Ordering::Relaxed);
+        }));
+        host.driver_init(3, 65_536);
+        host.listen_inline_with_limit(564, 4, || {
+            Some(Box::new(FramingEchoHandler { rx_buf: Vec::new() }))
+        });
+        let adapter = IoRingVsockAdapter::new(Arc::clone(&host));
+
+        let base_hdr = VsockHeader {
+            src_cid: VSOCK_GUEST_CID,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 43_001,
+            dst_port: 564,
+            len: 0,
+            pkt_type: TYPE_STREAM,
+            op: OP_REQUEST,
+            flags: 0,
+            buf_alloc: DEFAULT_BUF_ALLOC,
+            fwd_cnt: 0,
+        };
+        let mut cqes = [io_ring::IoCqe::default(); 128];
+
+        // Handshake via IoRingVsockAdapter::drain_ring (exact vm.rs production path).
+        let req_pkt = base_hdr.encode(&[]);
+        ring.memory().write_bytes(tx_base, &req_pkt);
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_VSOCK_TX_PKT,
+            flags: 0,
+            dev_id: 0,
+            len: req_pkt.len() as u32,
+            user_data: 1,
+            guest_addr: tx_base as u64,
+            offset_or_port: 0,
+        }));
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_VSOCK_RX_BUF,
+            flags: 0,
+            dev_id: 0,
+            len: 128,
+            user_data: 2,
+            guest_addr: rx_base as u64,
+            offset_or_port: 0,
+        }));
+        guest.disarm_irq();
+        let _ = guest.submit_need_kick();
+        assert_eq!(adapter.drain_ring(&ring, 64).drained, 2);
+        assert_eq!(guest.drain_cqes(&mut cqes), 2);
+        assert_eq!(legacy_irqs.load(Ordering::Relaxed), 0);
+
+        // Batch 32 TX + 32 RX (including fragmented 2-packet frame and coalesced 2-frame packet) in 1 kick.
+        let rw_hdr = VsockHeader { op: OP_RW, ..base_hdr };
+        let make_frame = |tag: u16, body: &[u8]| -> Vec<u8> {
+            let total = (7 + body.len()) as u32;
+            let mut v = Vec::with_capacity(total as usize);
+            v.extend_from_slice(&total.to_le_bytes());
+            v.push(84);
+            v.extend_from_slice(&tag.to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+
+        // 30 normal single-frame packets + 2 packets carrying 1 fragmented 4 KiB frame = 32 TX, 31 replies!
+        let mut expected_replies: Vec<Vec<u8>> = Vec::with_capacity(31);
+        for i in 0..30usize {
+            let f = make_frame(i as u16, &[i as u8; 64]);
+            let pkt = rw_hdr.encode(&f);
+            expected_replies.push(f);
+            ring.memory().write_bytes(tx_base + i * 256, &pkt);
+            assert!(guest.try_stage_sqe(io_ring::IoSqe {
+                opcode: io_ring::OP_VSOCK_TX_PKT,
+                flags: 0,
+                dev_id: 0,
+                len: pkt.len() as u32,
+                user_data: 10 + i as u64,
+                guest_addr: (tx_base + i * 256) as u64,
+                offset_or_port: 0,
+            }));
+        }
+        let big_body: Vec<u8> = (0..4096usize).map(|j| (j & 0xff) as u8).collect();
+        let big_frame = make_frame(999, &big_body);
+        let frag1 = rw_hdr.encode(&big_frame[..2048]);
+        let frag2 = rw_hdr.encode(&big_frame[2048..]);
+        expected_replies.push(big_frame);
+        let frag_off = tx_base + 30 * 256;
+        ring.memory().write_bytes(frag_off, &frag1);
+        ring.memory().write_bytes(frag_off + 4096, &frag2);
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_VSOCK_TX_PKT,
+            flags: 0,
+            dev_id: 0,
+            len: frag1.len() as u32,
+            user_data: 40,
+            guest_addr: frag_off as u64,
+            offset_or_port: 0,
+        }));
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_VSOCK_TX_PKT,
+            flags: 0,
+            dev_id: 0,
+            len: frag2.len() as u32,
+            user_data: 41,
+            guest_addr: (frag_off + 4096) as u64,
+            offset_or_port: 0,
+        }));
+        for i in 0..31usize {
+            let rx_addr = rx_base + i * 4200;
+            assert!(guest.try_stage_sqe(io_ring::IoSqe {
+                opcode: io_ring::OP_VSOCK_RX_BUF,
+                flags: 0,
+                dev_id: 0,
+                len: 4200,
+                user_data: 100 + i as u64,
+                guest_addr: rx_addr as u64,
+                offset_or_port: 0,
+            }));
+        }
+
+        let _ = guest.submit_need_kick();
+        let rep = adapter.drain_ring(&ring, 64);
+        assert_eq!(rep.drained, 63);
+        assert_eq!(guest.drain_cqes(&mut cqes), 63);
+        for (i, exp) in expected_replies.iter().enumerate() {
+            let cqe = cqes[32 + i];
+            assert_eq!(cqe.res, (VSOCK_HEADER_SIZE + exp.len()) as i32);
+            let mut got = vec![0u8; cqe.res as usize];
+            ring.memory().read_bytes(rx_base + i * 4200, &mut got);
+            assert_eq!(&got[VSOCK_HEADER_SIZE..], exp.as_slice());
+        }
+
+        // Verify coalesced host IRQs (0 legacy IRQs fired during ring drain, >= 32 coalesced).
+        assert_eq!(legacy_irqs.load(Ordering::Relaxed), 0);
+        let st = adapter.stats();
+        assert!(st.coalesced_host_irqs >= 32);
+
+        // Verify non-ring legacy traffic (e.g. background kwtty thread) still fires raise_irq!
+        let host_bg = Arc::clone(&host);
+        std::thread::spawn(move || {
+            host_bg.send_rst(VSOCK_GUEST_CID, 50_000, 1022, TYPE_STREAM);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(legacy_irqs.load(Ordering::Relaxed), 1);
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn io_ring_vsock_adapter_tx_only_kick_raises_single_coalesced_irq_when_rx_remains_pending() {
+        use std::sync::atomic::AtomicU8;
+
+        struct EchoInline;
+        impl InlineVsockHandler for EchoInline {
+            fn on_data(&mut self, payload: &[u8], out_reply: &mut Vec<u8>) -> InlineAction {
+                out_reply.extend_from_slice(payload);
+                InlineAction::Continue
+            }
+            fn on_close(&mut self) {}
+        }
+
+        #[repr(align(128))]
+        struct AlignedPage([AtomicU8; 4096]);
+        let pages: Vec<AlignedPage> = (0..64)
+            .map(|_| AlignedPage(std::array::from_fn(|_| AtomicU8::new(0))))
+            .collect();
+        // SAFETY: `AlignedPage` is `#[repr(align(128))]` wrapping `[AtomicU8; 4096]`.
+        let mem: &[AtomicU8] =
+            unsafe { std::slice::from_raw_parts(pages[0].0.as_ptr(), pages.len() * 4096) };
+        let ring_base = 4096usize;
+        let tx_base = 32_768usize;
+
+        let ring = io_ring::SharedIoRing::init_in_place(
+            mem,
+            ring_base,
+            64,
+            64,
+            io_ring::IO_RING_F_VSOCK | io_ring::IO_RING_F_IRQ_SUPPRESS,
+        )
+        .unwrap();
+        let mut guest = io_ring::GuestIoRing::attach(mem, ring_base).unwrap();
+
+        let irqs = Arc::new(AtomicU64::new(0));
+        let irqs_c = Arc::clone(&irqs);
+        let host = VsockHost::new(Arc::new(move || {
+            irqs_c.fetch_add(1, Ordering::Relaxed);
+        }));
+        host.driver_init(3, 65_536);
+        host.listen_inline_with_limit(564, 4, || Some(Box::new(EchoInline)));
+        let adapter = IoRingVsockAdapter::new(Arc::clone(&host));
+
+        let base_hdr = VsockHeader {
+            src_cid: VSOCK_GUEST_CID,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 44_500,
+            dst_port: 564,
+            len: 0,
+            pkt_type: TYPE_STREAM,
+            op: OP_REQUEST,
+            flags: 0,
+            buf_alloc: DEFAULT_BUF_ALLOC,
+            fwd_cnt: 0,
+        };
+        let mut cqes = [io_ring::IoCqe::default(); 64];
+
+        // 1. TX-only OP_REQUEST (real Linux kwvsock pattern: no OP_VSOCK_RX_BUF in same kick!).
+        let req_pkt = base_hdr.encode(&[]);
+        ring.memory().write_bytes(tx_base, &req_pkt);
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_VSOCK_TX_PKT,
+            flags: 0,
+            dev_id: 0,
+            len: req_pkt.len() as u32,
+            user_data: 1,
+            guest_addr: tx_base as u64,
+            offset_or_port: 0,
+        }));
+        guest.disarm_irq();
+        let _ = guest.submit_need_kick();
+        assert_eq!(adapter.drain_ring(&ring, 64).drained, 1);
+        assert_eq!(guest.drain_cqes(&mut cqes), 1);
+        // OP_RESPONSE is pending in host->guest RX queue -> MUST fire 1 IRQ so kwvsock_irq wakes!
+        assert_eq!(irqs.load(Ordering::Relaxed), 1);
+        let resp = host.driver_recv().expect("OP_RESPONSE");
+        assert_eq!(VsockHeader::decode(&resp).unwrap().op, OP_RESPONSE);
+
+        // 2. 16-packet TX-only batch -> coalesces 16 per-packet IRQs into EXACTLY 1 IRQ!
+        let rw_hdr = VsockHeader { op: OP_RW, ..base_hdr };
+        for i in 0..16usize {
+            let payload = [i as u8; 32];
+            let pkt = rw_hdr.encode(&payload);
+            let off = tx_base + i * 128;
+            ring.memory().write_bytes(off, &pkt);
+            assert!(guest.try_stage_sqe(io_ring::IoSqe {
+                opcode: io_ring::OP_VSOCK_TX_PKT,
+                flags: 0,
+                dev_id: 0,
+                len: pkt.len() as u32,
+                user_data: 10 + i as u64,
+                guest_addr: off as u64,
+                offset_or_port: 0,
+            }));
+        }
+        let _ = guest.submit_need_kick();
+        assert_eq!(adapter.drain_ring(&ring, 64).drained, 16);
+        assert_eq!(guest.drain_cqes(&mut cqes), 16);
+        assert_eq!(
+            irqs.load(Ordering::Relaxed),
+            2,
+            "16-pkt TX-only batch must coalesce 16 IRQs into exactly 1 wakeup IRQ"
+        );
+        assert_eq!(adapter.stats().coalesced_host_irqs, 17);
+        for i in 0..16usize {
+            let pkt = host.driver_recv().expect("queued reply");
+            assert_eq!(&pkt[VSOCK_HEADER_SIZE..], &[i as u8; 32]);
+        }
         host.shutdown();
     }
 }

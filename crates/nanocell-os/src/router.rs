@@ -3,7 +3,6 @@
 //! (`bash`) and **OS Sandbox** (`os`).
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 
 /// Target shell layer selected by [`select_shell_route`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,64 +13,97 @@ pub enum ShellRoute {
 
 /// Commands not provided by the Core Sandbox WASI toolbox that should route straight to the
 /// OS Sandbox when invoked in command position under `runtime: "auto"`.
-const OS_SANDBOX_COMMANDS: &[&str] = &[
-    "ps", "free", "dmesg", "mount", "umount", "ip", "ifconfig", "ping", "vi", "ash", "apk", "apt",
-    "apt-get", "make", "gcc", "cc", "uname",
-];
+#[inline]
+fn is_os_sandbox_command(base: &str) -> bool {
+    matches!(
+        base,
+        "ps" | "free"
+            | "dmesg"
+            | "mount"
+            | "umount"
+            | "ip"
+            | "ifconfig"
+            | "ping"
+            | "vi"
+            | "ash"
+            | "apk"
+            | "apt"
+            | "apt-get"
+            | "make"
+            | "gcc"
+            | "cc"
+            | "uname"
+    )
+}
 
 /// Git write/network subcommands unsupported by Core Sandbox's read-only `gitoxide` WASI binary.
-const OS_GIT_WRITE_SUBCOMMANDS: &[&str] = &[
-    "add",
-    "am",
-    "apply",
-    "archive",
-    "bisect",
-    "checkout",
-    "cherry-pick",
-    "clean",
-    "clone",
-    "commit",
-    "daemon",
-    "fetch",
-    "gc",
-    "init",
-    "merge",
-    "mv",
-    "notes",
-    "pull",
-    "push",
-    "rebase",
-    "reflog",
-    "reset",
-    "restore",
-    "revert",
-    "rm",
-    "sparse-checkout",
-    "stash",
-    "submodule",
-    "switch",
-    "worktree",
-];
+#[inline]
+fn is_os_git_write_subcommand(sub: &str) -> bool {
+    matches!(
+        sub,
+        "add"
+            | "am"
+            | "apply"
+            | "archive"
+            | "bisect"
+            | "checkout"
+            | "cherry-pick"
+            | "clean"
+            | "clone"
+            | "commit"
+            | "daemon"
+            | "fetch"
+            | "gc"
+            | "init"
+            | "merge"
+            | "mv"
+            | "notes"
+            | "pull"
+            | "push"
+            | "rebase"
+            | "reflog"
+            | "reset"
+            | "restore"
+            | "revert"
+            | "rm"
+            | "sparse-checkout"
+            | "stash"
+            | "submodule"
+            | "switch"
+            | "worktree"
+    )
+}
 
-const OS_GIT_REMOTE_WRITE_SUBCOMMANDS: &[&str] = &[
-    "add", "remove", "rm", "rename", "set-url", "prune", "update",
-];
+#[inline]
+fn is_os_git_remote_write_subcommand(sub: &str) -> bool {
+    matches!(
+        sub,
+        "add" | "remove" | "rm" | "rename" | "set-url" | "prune" | "update"
+    )
+}
 
 /// Git global flags that consume the following argument before the subcommand.
-const GIT_FLAGS_WITH_ARG: &[&str] = &[
-    "-C",
-    "-c",
-    "--git-dir",
-    "--work-tree",
-    "--namespace",
-    "--super-prefix",
-    "--config-env",
-];
+#[inline]
+fn is_git_flag_with_arg(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-C" | "-c"
+            | "--git-dir"
+            | "--work-tree"
+            | "--namespace"
+            | "--super-prefix"
+            | "--config-env"
+    )
+}
 
 /// Shell syntax keywords after which the next token is still in command position.
-const SHELL_COMMAND_PREFIX_KEYWORDS: &[&str] = &[
-    "if", "then", "elif", "else", "do", "while", "until", "!", "{",
-];
+#[inline]
+fn is_shell_command_prefix_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "{"
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrefixWrapper {
@@ -84,6 +116,7 @@ enum PrefixWrapper {
 }
 
 impl PrefixWrapper {
+    #[inline]
     fn from_command(base: &str) -> Option<Self> {
         match base {
             "env" => Some(Self::Env),
@@ -96,6 +129,7 @@ impl PrefixWrapper {
         }
     }
 
+    #[inline]
     fn takes_flag_arg(self, flag: &str) -> bool {
         match self {
             Self::Env => matches!(flag, "-u" | "-C" | "--unset" | "--chdir"),
@@ -153,20 +187,31 @@ impl PrefixWrapper {
 }
 
 /// Built-in Core Sandbox `/dev/*` device names kept inside Core Sandbox.
-const CORE_DEVFS_NAMES: &[&str] = &[
-    "null", "zero", "full", "urandom", "random", "tty", "stdin", "stdout", "stderr",
-];
+#[inline]
+fn is_core_devfs_name(name: &str) -> bool {
+    matches!(
+        name,
+        "null" | "zero" | "full" | "urandom" | "random" | "tty" | "stdin" | "stdout" | "stderr"
+    )
+}
 
 /// Standard shell interpreters executed directly without inline shebang wrapping.
-const SHELL_INTERPRETERS: &[&str] = &[
-    "sh", "bash", "dash", "ash", "zsh", "ksh", "brush", "nanocell",
-];
+#[inline]
+fn is_shell_interpreter(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh" | "brush" | "nanocell"
+    )
+}
 
 /// Guard nested command substitutions against pathological recursion depth.
 const MAX_SUBST_DEPTH: usize = 16;
 
-fn matches_directive(script: &str, target: &str) -> bool {
-    let trimmed = script.trim_start();
+#[inline]
+fn parse_explicit_directive(trimmed: &str) -> Option<ShellRoute> {
+    if !trimmed.starts_with('#') {
+        return None;
+    }
     let first_line = trimmed
         .split('\n')
         .next()
@@ -175,30 +220,39 @@ fn matches_directive(script: &str, target: &str) -> bool {
         .trim_end_matches([' ', '\t']);
 
     if let Some(rest) = first_line.strip_prefix("#!") {
-        return rest == target;
+        return match rest {
+            "os" => Some(ShellRoute::Os),
+            "core" => Some(ShellRoute::Bash),
+            _ => None,
+        };
     }
     if let Some(rest) = first_line.strip_prefix('#') {
         let mut parts = rest.split_ascii_whitespace();
-        if parts.next() == Some("@runtime")
-            && parts.next() == Some(target)
-            && parts.next().is_none()
-        {
-            return true;
+        if parts.next() == Some("@runtime") {
+            let target = parts.next();
+            if parts.next().is_none() {
+                return match target {
+                    Some("os") => Some(ShellRoute::Os),
+                    Some("core") => Some(ShellRoute::Bash),
+                    _ => None,
+                };
+            }
         }
     }
-    false
+    None
 }
 
 /// Returns `true` when `script` starts with an explicit `#!os` or `# @runtime os` directive.
 pub fn has_explicit_os_directive(script: &str) -> bool {
-    matches_directive(script, "os")
+    parse_explicit_directive(script.trim_start()) == Some(ShellRoute::Os)
 }
 
 /// Returns `true` when `script` starts with an explicit `#!core` or `# @runtime core` directive.
 pub fn has_explicit_core_directive(script: &str) -> bool {
-    matches_directive(script, "core")
+    parse_explicit_directive(script.trim_start()) == Some(ShellRoute::Bash)
 }
 
+#[inline]
 fn command_basename(token: &str) -> &str {
     match token.rfind('/') {
         Some(idx) => &token[idx + 1..],
@@ -206,6 +260,7 @@ fn command_basename(token: &str) -> &str {
     }
 }
 
+#[inline]
 fn is_env_assignment(token: &str) -> bool {
     let Some((name, _)) = token.split_once('=') else {
         return false;
@@ -218,94 +273,112 @@ fn is_env_assignment(token: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+#[inline]
 fn is_dev_path_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
 }
 
+#[inline]
 fn is_kernel_path_boundary_before(text: &str, idx: usize) -> bool {
-    match text[..idx].chars().next_back() {
-        None => true,
-        Some(prev) => !(prev.is_alphanumeric() || matches!(prev, '.' | '_' | '-' | '/')),
-    }
-}
-
-fn contains_kernel_prefix_at_boundary(text: &str, prefix: &str) -> bool {
-    let mut offset = 0usize;
-    while let Some(rel) = text[offset..].find(prefix) {
-        let abs = offset + rel;
-        if is_kernel_path_boundary_before(text, abs) {
-            return true;
-        }
-        offset = abs + 1;
-    }
-    false
-}
-
-fn references_os_kernel_path(text: &str, custom_devices: &HashSet<&str>) -> bool {
-    if contains_kernel_prefix_at_boundary(text, "/proc/")
-        || contains_kernel_prefix_at_boundary(text, "/sys/")
-    {
+    if idx == 0 {
         return true;
     }
-    let mut offset = 0usize;
-    while let Some(rel) = text[offset..].find("/dev/") {
-        let abs = offset + rel;
-        if !is_kernel_path_boundary_before(text, abs) {
-            offset = abs + 1;
-            continue;
+    let prev = text.as_bytes()[idx - 1];
+    if prev.is_ascii() {
+        !(prev.is_ascii_alphanumeric() || matches!(prev, b'.' | b'_' | b'-' | b'/'))
+    } else {
+        !text[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+    }
+}
+
+#[inline]
+fn is_custom_dev_subpath(sub: &str, custom_device_paths: &[&str]) -> bool {
+    custom_device_paths
+        .iter()
+        .any(|dev| dev.strip_prefix("/dev/") == Some(sub))
+}
+
+fn references_os_kernel_path(text: &str, custom_device_paths: &[&str]) -> bool {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    // Minimum kernel prefix is 5 bytes (`/sys/` or `/dev/`).
+    if len < 5 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + 5 <= len {
+        // Fast scan to the next '/'.
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'/') else {
+            return false;
+        };
+        let abs = i + rel;
+        let rem = &bytes[abs..];
+        if rem.len() < 5 {
+            return false;
         }
-        let after = &text[abs + 5..];
-        let bytes = after.as_bytes();
-        let mut end = 0usize;
-        while end < bytes.len() {
-            let is_slash_sep = bytes[end] == b'/'
-                && end > 0
-                && end + 1 < bytes.len()
-                && is_dev_path_char(bytes[end + 1]);
-            if is_dev_path_char(bytes[end]) || is_slash_sep {
-                end += 1;
-            } else {
-                break;
+        if is_kernel_path_boundary_before(text, abs) {
+            if rem.starts_with(b"/proc/") || rem.starts_with(b"/sys/") {
+                return true;
             }
-        }
-        if end > 0 {
-            let sub = &after[..end];
-            let first_seg = sub.split('/').next().unwrap_or("");
-            if first_seg != "fd" && !CORE_DEVFS_NAMES.contains(&sub) {
-                let full_dev = format!("/dev/{sub}");
-                if !custom_devices.contains(full_dev.as_str()) {
-                    return true;
+            if rem.starts_with(b"/dev/") {
+                let after = &text[abs + 5..];
+                let after_bytes = after.as_bytes();
+                let mut end = 0usize;
+                while end < after_bytes.len() {
+                    let is_slash_sep = after_bytes[end] == b'/'
+                        && end > 0
+                        && end + 1 < after_bytes.len()
+                        && is_dev_path_char(after_bytes[end + 1]);
+                    if is_dev_path_char(after_bytes[end]) || is_slash_sep {
+                        end += 1;
+                    } else {
+                        break;
+                    }
                 }
+                if end > 0 {
+                    let sub = &after[..end];
+                    let first_seg = sub.split('/').next().unwrap_or("");
+                    if first_seg != "fd"
+                        && !is_core_devfs_name(sub)
+                        && !is_custom_dev_subpath(sub, custom_device_paths)
+                    {
+                        return true;
+                    }
+                    i = abs + 5 + end;
+                } else {
+                    i = abs + 5;
+                }
+                continue;
             }
-            offset = abs + 5 + end;
-        } else {
-            offset = abs + 5;
         }
+        i = abs + 1;
     }
     false
 }
 
-#[derive(Debug)]
-enum ShellToken {
-    Sep,
-    Redir,
-    Word {
-        value: String,
-        quoted: bool,
-        env_assignable: bool,
-    },
-}
-
-struct PendingHeredoc {
-    delim: String,
+struct PendingHeredoc<'a> {
+    delim: Cow<'a, str>,
     strip_tabs: bool,
 }
 
+#[inline]
 fn is_heredoc_delim_stop(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>')
 }
 
-fn skip_pending_heredocs(bytes: &[u8], i: &mut usize, pending: &mut Vec<PendingHeredoc>) {
+#[inline]
+fn is_word_stop(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+    )
+}
+
+fn skip_pending_heredocs(script: &str, i: &mut usize, pending: &mut Vec<PendingHeredoc<'_>>) {
+    let bytes = script.as_bytes();
     let len = bytes.len();
     for hd in pending.drain(..) {
         while *i < len {
@@ -317,18 +390,14 @@ fn skip_pending_heredocs(bytes: &[u8], i: &mut usize, pending: &mut Vec<PendingH
             if *i < len && bytes[*i] == b'\n' {
                 *i += 1;
             }
-            let mut line = String::from_utf8_lossy(&bytes[start..line_end]);
-            let mut s = line.as_ref();
+            let mut s = &script[start..line_end];
             if let Some(stripped) = s.strip_suffix('\r') {
                 s = stripped;
             }
             if hd.strip_tabs {
                 s = s.trim_start_matches('\t');
             }
-            let matched = s == hd.delim;
-            // Release borrow before continuing loop
-            let _ = &mut line;
-            if matched {
+            if s == hd.delim.as_ref() {
                 break;
             }
         }
@@ -336,8 +405,9 @@ fn skip_pending_heredocs(bytes: &[u8], i: &mut usize, pending: &mut Vec<PendingH
 }
 
 /// Quote-aware scanner for `$(...)` starting immediately after `$(`.
-/// Returns `(sub_end, next_index)` where `bytes[start..sub_end]` is the inner command.
-fn scan_command_substitution(bytes: &[u8], start: usize, depth: usize) -> (usize, usize) {
+/// Returns `(sub_end, next_index)` where `script[start..sub_end]` is the inner command.
+fn scan_command_substitution(script: &str, start: usize, depth: usize) -> (usize, usize) {
+    let bytes = script.as_bytes();
     let len = bytes.len();
     let mut i = start;
     let mut paren_depth = 1usize;
@@ -373,13 +443,12 @@ fn scan_command_substitution(bytes: &[u8], start: usize, depth: usize) -> (usize
                     && bytes.get(i + 2) != Some(&b'(')
                     && depth < MAX_SUBST_DEPTH
                 {
-                    let (_, next_i) = scan_command_substitution(bytes, i + 2, depth + 1);
+                    let (_, next_i) = scan_command_substitution(script, i + 2, depth + 1);
                     i = next_i;
                     continue;
                 }
                 if bytes[i] == b'`' {
-                    let (_, next_i) = scan_backtick_substitution(bytes, i + 1);
-                    i = next_i;
+                    i = skip_backtick_substitution(bytes, i + 1);
                     continue;
                 }
                 i += 1;
@@ -391,8 +460,7 @@ fn scan_command_substitution(bytes: &[u8], start: usize, depth: usize) -> (usize
             continue;
         }
         if c == b'`' {
-            let (_, next_i) = scan_backtick_substitution(bytes, i + 1);
-            i = next_i;
+            i = skip_backtick_substitution(bytes, i + 1);
             at_word_start = false;
             continue;
         }
@@ -407,7 +475,7 @@ fn scan_command_substitution(bytes: &[u8], start: usize, depth: usize) -> (usize
             && bytes.get(i + 2) != Some(&b'(')
             && depth < MAX_SUBST_DEPTH
         {
-            let (_, next_i) = scan_command_substitution(bytes, i + 2, depth + 1);
+            let (_, next_i) = scan_command_substitution(script, i + 2, depth + 1);
             i = next_i;
             at_word_start = false;
             continue;
@@ -437,42 +505,70 @@ fn scan_command_substitution(bytes: &[u8], start: usize, depth: usize) -> (usize
     (len, len)
 }
 
-/// Scan a backtick command substitution starting immediately after the opening `` ` ``.
-fn scan_backtick_substitution(bytes: &[u8], start: usize) -> (String, usize) {
+/// Skip past a backtick command substitution starting immediately after the opening `` ` ``.
+#[inline]
+fn skip_backtick_substitution(bytes: &[u8], start: usize) -> usize {
     let len = bytes.len();
     let mut i = start;
-    let mut out = Vec::new();
     while i < len && bytes[i] != b'`' {
         if bytes[i] == b'\\' && i + 1 < len {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    if i < len { i + 1 } else { i }
+}
+
+/// Scan a backtick command substitution starting immediately after the opening `` ` ``,
+/// borrowing directly from `script` when no backslash escapes are present.
+fn scan_backtick_substitution<'a>(script: &'a str, start: usize) -> (Cow<'a, str>, usize) {
+    let bytes = script.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    let mut out: Option<Vec<u8>> = None;
+    while i < len && bytes[i] != b'`' {
+        if bytes[i] == b'\\' && i + 1 < len {
+            let buf = out.get_or_insert_with(|| bytes[start..i].to_vec());
             let next = bytes[i + 1];
             if matches!(next, b'$' | b'`' | b'\\' | b'"') {
-                out.push(next);
+                buf.push(next);
             } else {
-                out.push(b'\\');
-                out.push(next);
+                buf.push(b'\\');
+                buf.push(next);
             }
             i += 2;
             continue;
         }
-        out.push(bytes[i]);
+        if let Some(buf) = out.as_mut() {
+            buf.push(bytes[i]);
+        }
         i += 1;
     }
     let next_i = if i < len { i + 1 } else { i };
-    (String::from_utf8_lossy(&out).into_owned(), next_i)
+    let content = match out {
+        None => Cow::Borrowed(&script[start..i]),
+        Some(buf) => match String::from_utf8(buf) {
+            Ok(s) => Cow::Owned(s),
+            Err(e) => Cow::Owned(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        },
+    };
+    (content, next_i)
 }
 
 /// Scan an arithmetic expansion `$((...))` or compound command `((...))` starting immediately
-/// after `((`, inspecting any embedded command substitutions independently.
+/// after `((`, inspecting any embedded command substitutions independently and short-circuiting
+/// as soon as one requires the OS Sandbox.
 fn scan_arith_expr(
-    bytes: &[u8],
+    script: &str,
     start: usize,
-    custom_devices: &HashSet<&str>,
+    custom_device_paths: &[&str],
     depth: usize,
 ) -> (usize, bool) {
+    let bytes = script.as_bytes();
     let len = bytes.len();
     let mut i = start;
     let mut paren_depth = 0usize;
-    let mut sub_requires_os = false;
     while i < len {
         if bytes[i] == b'\\' && i + 1 < len {
             i += 2;
@@ -480,25 +576,29 @@ fn scan_arith_expr(
         }
         if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'(') && depth < MAX_SUBST_DEPTH {
             if bytes.get(i + 2) == Some(&b'(') {
-                let (next_i, req) = scan_arith_expr(bytes, i + 3, custom_devices, depth + 1);
+                let (next_i, req) =
+                    scan_arith_expr(script, i + 3, custom_device_paths, depth + 1);
                 if req {
-                    sub_requires_os = true;
+                    return (next_i, true);
                 }
                 i = next_i;
                 continue;
             }
-            let (sub_end, next_i) = scan_command_substitution(bytes, i + 2, depth + 1);
-            let sub_src = String::from_utf8_lossy(&bytes[i + 2..sub_end]);
-            if script_requires_os_sandbox_inner(&sub_src, custom_devices, depth + 1) {
-                sub_requires_os = true;
+            let (sub_end, next_i) = scan_command_substitution(script, i + 2, depth + 1);
+            if script_requires_os_sandbox_inner(
+                &script[i + 2..sub_end],
+                custom_device_paths,
+                depth + 1,
+            ) {
+                return (next_i, true);
             }
             i = next_i;
             continue;
         }
         if bytes[i] == b'`' && depth < MAX_SUBST_DEPTH {
-            let (sub_src, next_i) = scan_backtick_substitution(bytes, i + 1);
-            if script_requires_os_sandbox_inner(&sub_src, custom_devices, depth + 1) {
-                sub_requires_os = true;
+            let (sub_src, next_i) = scan_backtick_substitution(script, i + 1);
+            if script_requires_os_sandbox_inner(&sub_src, custom_device_paths, depth + 1) {
+                return (next_i, true);
             }
             i = next_i;
             continue;
@@ -515,34 +615,191 @@ fn scan_arith_expr(
                 continue;
             }
             if bytes.get(i + 1) == Some(&b')') {
-                return (i + 2, sub_requires_os);
+                return (i + 2, false);
             }
-            return (i + 1, sub_requires_os);
+            return (i + 1, false);
         }
         i += 1;
     }
-    (len, sub_requires_os)
+    (len, false)
 }
 
-/// Lightweight single-pass shell tokenizer skipping comments (`#...`), heredoc bodies,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitParseState {
+    None,
+    Scanning,
+    ExpectFlagArg,
+    AfterRemote,
+}
+
+/// Streaming single-pass command-position state machine eliminating intermediate token vectors.
+struct RouteScanState {
+    at_command_start: bool,
+    active_wrapper: Option<PrefixWrapper>,
+    expect_wrapper_flag_arg: bool,
+    skip_next_redir_target: bool,
+    git_state: GitParseState,
+}
+
+impl RouteScanState {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            at_command_start: true,
+            active_wrapper: None,
+            expect_wrapper_flag_arg: false,
+            skip_next_redir_target: false,
+            git_state: GitParseState::None,
+        }
+    }
+
+    #[inline]
+    fn on_sep(&mut self) {
+        self.at_command_start = true;
+        self.active_wrapper = None;
+        self.expect_wrapper_flag_arg = false;
+        self.skip_next_redir_target = false;
+        self.git_state = GitParseState::None;
+    }
+
+    #[inline]
+    fn on_redir(&mut self) {
+        self.skip_next_redir_target = true;
+    }
+
+    /// Process a single parsed word token; returns `true` to short-circuit to [`ShellRoute::Os`].
+    #[inline]
+    fn on_word(
+        &mut self,
+        val: &str,
+        quoted: bool,
+        only_quoted: bool,
+        env_assignable: bool,
+        custom_device_paths: &[&str],
+    ) -> bool {
+        let quoted_direct_kernel = only_quoted
+            && quoted
+            && (val.starts_with("/proc/") || val.starts_with("/sys/") || val.starts_with("/dev/"));
+        if (!only_quoted || quoted_direct_kernel)
+            && references_os_kernel_path(val, custom_device_paths)
+        {
+            return true;
+        }
+
+        if self.skip_next_redir_target {
+            self.skip_next_redir_target = false;
+            return false;
+        }
+
+        match self.git_state {
+            GitParseState::None => {}
+            GitParseState::ExpectFlagArg => {
+                self.git_state = GitParseState::Scanning;
+                return false;
+            }
+            GitParseState::Scanning => {
+                if is_git_flag_with_arg(val) {
+                    self.git_state = GitParseState::ExpectFlagArg;
+                    return false;
+                }
+                if val.starts_with('-') {
+                    return false;
+                }
+                if is_os_git_write_subcommand(val) {
+                    return true;
+                }
+                if val == "remote" {
+                    self.git_state = GitParseState::AfterRemote;
+                    return false;
+                }
+                self.git_state = GitParseState::None;
+                return false;
+            }
+            GitParseState::AfterRemote => {
+                self.git_state = GitParseState::None;
+                return is_os_git_remote_write_subcommand(val);
+            }
+        }
+
+        if !self.at_command_start {
+            return false;
+        }
+
+        if self.expect_wrapper_flag_arg {
+            self.expect_wrapper_flag_arg = false;
+            return false;
+        }
+
+        if let Some(wrapper) = self.active_wrapper {
+            if val == "--" {
+                self.active_wrapper = None;
+                return false;
+            }
+            if wrapper.takes_flag_arg(val) {
+                self.expect_wrapper_flag_arg = true;
+                return false;
+            }
+            if val.starts_with('-') {
+                return false;
+            }
+            if env_assignable
+                && matches!(wrapper, PrefixWrapper::Env | PrefixWrapper::Sudo)
+                && is_env_assignment(val)
+            {
+                return false;
+            }
+            self.active_wrapper = None;
+        }
+
+        if env_assignable && is_env_assignment(val) {
+            return false;
+        }
+
+        let base = command_basename(val);
+        if !quoted && is_shell_command_prefix_keyword(base) {
+            return false;
+        }
+        if !quoted
+            && let Some(wrapper) = PrefixWrapper::from_command(base)
+        {
+            self.active_wrapper = Some(wrapper);
+            return false;
+        }
+
+        if is_os_sandbox_command(base) {
+            return true;
+        }
+        if base == "git" {
+            self.at_command_start = false;
+            self.git_state = GitParseState::Scanning;
+            return false;
+        }
+
+        self.at_command_start = false;
+        false
+    }
+}
+
+/// Single-pass streaming shell router skipping comments (`#...`), heredoc bodies,
 /// arithmetic expressions, and distinguishing quoted strings from unquoted tokens while
 /// recursively inspecting command substitutions (`$(...)`, `` `...` ``, `<(...)`, `>(...)`)
-/// independently without leaking separators into the outer token stream.
-fn tokenize_shell_for_routing(
+/// independently with immediate short-circuit on the first OS trigger and zero heap allocations
+/// on the common unquoted/simple-quoted path.
+fn script_requires_os_sandbox_inner(
     script: &str,
-    custom_devices: &HashSet<&str>,
+    custom_device_paths: &[&str],
     depth: usize,
-) -> (Vec<ShellToken>, bool) {
-    let mut tokens = Vec::new();
-    let mut requires_os = false;
+) -> bool {
     if depth > MAX_SUBST_DEPTH {
-        return (tokens, false);
+        return false;
     }
 
     let bytes = script.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-    let mut pending_heredocs: Vec<PendingHeredoc> = Vec::new();
+    let mut state = RouteScanState::new();
+    let mut pending_heredocs: Vec<PendingHeredoc<'_>> = Vec::new();
+    let mut scratch: Vec<u8> = Vec::new();
 
     while i < len {
         let ch = bytes[i];
@@ -553,10 +810,10 @@ fn tokenize_shell_for_routing(
         }
 
         if ch == b'\n' {
-            tokens.push(ShellToken::Sep);
+            state.on_sep();
             i += 1;
             if !pending_heredocs.is_empty() {
-                skip_pending_heredocs(bytes, &mut i, &mut pending_heredocs);
+                skip_pending_heredocs(script, &mut i, &mut pending_heredocs);
             }
             continue;
         }
@@ -582,16 +839,17 @@ fn tokenize_shell_for_routing(
         if matches!(bytes[redir_pos], b'<' | b'>') {
             // Process substitution `<(cmd)` / `>(cmd)`.
             if redir_pos == i && bytes.get(i + 1) == Some(&b'(') {
-                let (sub_end, next_i) = scan_command_substitution(bytes, i + 2, depth + 1);
-                let sub_src = String::from_utf8_lossy(&bytes[i + 2..sub_end]);
-                if script_requires_os_sandbox_inner(&sub_src, custom_devices, depth + 1) {
-                    requires_os = true;
+                let (sub_end, next_i) = scan_command_substitution(script, i + 2, depth + 1);
+                if script_requires_os_sandbox_inner(
+                    &script[i + 2..sub_end],
+                    custom_device_paths,
+                    depth + 1,
+                ) {
+                    return true;
                 }
-                tokens.push(ShellToken::Word {
-                    value: String::new(),
-                    quoted: false,
-                    env_assignable: false,
-                });
+                if state.on_word("", false, false, false, custom_device_paths) {
+                    return true;
+                }
                 i = next_i;
                 continue;
             }
@@ -610,22 +868,46 @@ fn tokenize_shell_for_routing(
                 while i < len && matches!(bytes[i], b' ' | b'\t') {
                     i += 1;
                 }
-                let mut delim = String::new();
+                let delim_start = i;
+                let mut delim_owned: Option<String> = None;
+                // Fast path: plain unquoted delimiter or single-quoted `'DELIM'`.
+                if i < len && bytes[i] == b'\'' {
+                    let q_start = i + 1;
+                    let mut q_end = q_start;
+                    while q_end < len && bytes[q_end] != b'\'' {
+                        q_end += 1;
+                    }
+                    let after_q = if q_end < len { q_end + 1 } else { q_end };
+                    if after_q >= len || is_heredoc_delim_stop(bytes[after_q]) {
+                        i = after_q;
+                        if q_end > q_start {
+                            pending_heredocs.push(PendingHeredoc {
+                                delim: Cow::Borrowed(&script[q_start..q_end]),
+                                strip_tabs,
+                            });
+                        }
+                        continue;
+                    }
+                }
                 while i < len && !is_heredoc_delim_stop(bytes[i]) {
                     let c = bytes[i];
                     if c == b'\'' || c == b'"' {
+                        let buf =
+                            delim_owned.get_or_insert_with(|| script[delim_start..i].to_string());
                         let q = c;
                         i += 1;
                         let seg_start = i;
                         while i < len && bytes[i] != q {
                             i += 1;
                         }
-                        delim.push_str(&String::from_utf8_lossy(&bytes[seg_start..i]));
+                        buf.push_str(&script[seg_start..i]);
                         if i < len {
                             i += 1;
                         }
                     } else if c == b'\\' && i + 1 < len {
-                        delim.push(bytes[i + 1] as char);
+                        let buf =
+                            delim_owned.get_or_insert_with(|| script[delim_start..i].to_string());
+                        buf.push(bytes[i + 1] as char);
                         i += 2;
                     } else {
                         let start = i;
@@ -636,9 +918,15 @@ fn tokenize_shell_for_routing(
                         {
                             i += 1;
                         }
-                        delim.push_str(&String::from_utf8_lossy(&bytes[start..i]));
+                        if let Some(buf) = delim_owned.as_mut() {
+                            buf.push_str(&script[start..i]);
+                        }
                     }
                 }
+                let delim = match delim_owned {
+                    None => Cow::Borrowed(&script[delim_start..i]),
+                    Some(s) => Cow::Owned(s),
+                };
                 if !delim.is_empty() {
                     pending_heredocs.push(PendingHeredoc { delim, strip_tabs });
                 }
@@ -646,7 +934,7 @@ fn tokenize_shell_for_routing(
             }
 
             let op = bytes[redir_pos];
-            tokens.push(ShellToken::Redir);
+            state.on_redir();
             if op == b'<'
                 && bytes.get(redir_pos + 1) == Some(&b'<')
                 && bytes.get(redir_pos + 2) == Some(&b'<')
@@ -664,28 +952,26 @@ fn tokenize_shell_for_routing(
 
         // Combined stdout+stderr redirection `&>` / `&>>`.
         if ch == b'&' && bytes.get(i + 1) == Some(&b'>') {
-            tokens.push(ShellToken::Redir);
+            state.on_redir();
             i += if bytes.get(i + 2) == Some(&b'>') { 3 } else { 2 };
             continue;
         }
 
         // Arithmetic compound command `((...))`.
         if ch == b'(' && bytes.get(i + 1) == Some(&b'(') {
-            let (next_i, sub_req) = scan_arith_expr(bytes, i + 2, custom_devices, depth + 1);
+            let (next_i, sub_req) = scan_arith_expr(script, i + 2, custom_device_paths, depth + 1);
             if sub_req {
-                requires_os = true;
+                return true;
             }
-            tokens.push(ShellToken::Word {
-                value: String::new(),
-                quoted: false,
-                env_assignable: false,
-            });
+            if state.on_word("", false, false, false, custom_device_paths) {
+                return true;
+            }
             i = next_i;
             continue;
         }
 
         if matches!(ch, b';' | b'&' | b'|' | b'(' | b')') {
-            tokens.push(ShellToken::Sep);
+            state.on_sep();
             if (matches!(ch, b'&' | b'|' | b';') && bytes.get(i + 1) == Some(&ch))
                 || (ch == b'|' && bytes.get(i + 1) == Some(&b'&'))
             {
@@ -696,19 +982,86 @@ fn tokenize_shell_for_routing(
             continue;
         }
 
-        let mut word = Vec::new();
+        // Fast path 1: pure single-quoted word `'...'` terminated by word boundary (zero copy).
+        if ch == b'\'' {
+            let content_start = i + 1;
+            let mut j = content_start;
+            while j < len && bytes[j] != b'\'' {
+                j += 1;
+            }
+            let after = if j < len { j + 1 } else { j };
+            if after >= len || is_word_stop(bytes[after]) {
+                let val = &script[content_start..j];
+                i = after;
+                if state.on_word(val, true, true, false, custom_device_paths) {
+                    return true;
+                }
+                continue;
+            }
+        }
+
+        // Fast path 2: pure double-quoted word `"..."` with no escapes/substitutions (zero copy).
+        if ch == b'"' {
+            let content_start = i + 1;
+            let mut j = content_start;
+            let mut simple = true;
+            while j < len && bytes[j] != b'"' {
+                let b = bytes[j];
+                if b == b'\\' || b == b'`' || (b == b'$' && bytes.get(j + 1) == Some(&b'(')) {
+                    simple = false;
+                    break;
+                }
+                j += 1;
+            }
+            if simple {
+                let after = if j < len { j + 1 } else { j };
+                if after >= len || is_word_stop(bytes[after]) {
+                    let val = &script[content_start..j];
+                    i = after;
+                    if state.on_word(val, true, true, false, custom_device_paths) {
+                        return true;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Fast path 3: pure unquoted word with no quotes, escapes, or substitutions (zero copy).
+        let word_start = i;
+        while i < len {
+            let c = bytes[i];
+            if is_word_stop(c)
+                || matches!(c, b'\'' | b'"' | b'\\' | b'`')
+                || (c == b'$' && bytes.get(i + 1) == Some(&b'('))
+            {
+                break;
+            }
+            i += 1;
+        }
+        if i >= len || is_word_stop(bytes[i]) {
+            if i > word_start {
+                let val = &script[word_start..i];
+                if state.on_word(val, false, false, true, custom_device_paths) {
+                    return true;
+                }
+            }
+            continue;
+        }
+
+        // General path: mixed quotes, escapes, or substitutions; reuse `scratch` buffer.
+        scratch.clear();
         let mut had_quote = false;
-        let mut only_quoted = true;
+        let mut only_quoted = i == word_start;
         let mut had_subst = false;
         let mut quoted_before_eq = false;
-        let mut seen_eq = false;
+        let mut seen_eq = bytes[word_start..i].contains(&b'=');
+        if i > word_start {
+            scratch.extend_from_slice(&bytes[word_start..i]);
+        }
 
         while i < len {
             let c = bytes[i];
-            if matches!(
-                c,
-                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
-            ) {
+            if is_word_stop(c) {
                 break;
             }
             if c == b'$' && bytes.get(i + 1) == Some(&b'(') {
@@ -716,16 +1069,19 @@ fn tokenize_shell_for_routing(
                 only_quoted = false;
                 if bytes.get(i + 2) == Some(&b'(') {
                     let (next_i, sub_req) =
-                        scan_arith_expr(bytes, i + 3, custom_devices, depth + 1);
+                        scan_arith_expr(script, i + 3, custom_device_paths, depth + 1);
                     if sub_req {
-                        requires_os = true;
+                        return true;
                     }
                     i = next_i;
                 } else {
-                    let (sub_end, next_i) = scan_command_substitution(bytes, i + 2, depth + 1);
-                    let sub_src = String::from_utf8_lossy(&bytes[i + 2..sub_end]);
-                    if script_requires_os_sandbox_inner(&sub_src, custom_devices, depth + 1) {
-                        requires_os = true;
+                    let (sub_end, next_i) = scan_command_substitution(script, i + 2, depth + 1);
+                    if script_requires_os_sandbox_inner(
+                        &script[i + 2..sub_end],
+                        custom_device_paths,
+                        depth + 1,
+                    ) {
+                        return true;
                     }
                     i = next_i;
                 }
@@ -734,9 +1090,9 @@ fn tokenize_shell_for_routing(
             if c == b'`' {
                 had_subst = true;
                 only_quoted = false;
-                let (sub_src, next_i) = scan_backtick_substitution(bytes, i + 1);
-                if script_requires_os_sandbox_inner(&sub_src, custom_devices, depth + 1) {
-                    requires_os = true;
+                let (sub_src, next_i) = scan_backtick_substitution(script, i + 1);
+                if script_requires_os_sandbox_inner(&sub_src, custom_device_paths, depth + 1) {
+                    return true;
                 }
                 i = next_i;
                 continue;
@@ -751,7 +1107,7 @@ fn tokenize_shell_for_routing(
                 while i < len && bytes[i] != b'\'' {
                     i += 1;
                 }
-                word.extend_from_slice(&bytes[start..i]);
+                scratch.extend_from_slice(&bytes[start..i]);
                 if i < len {
                     i += 1;
                 }
@@ -765,7 +1121,7 @@ fn tokenize_shell_for_routing(
                 i += 1;
                 while i < len && bytes[i] != b'"' {
                     if bytes[i] == b'\\' && i + 1 < len {
-                        word.push(bytes[i + 1]);
+                        scratch.push(bytes[i + 1]);
                         i += 2;
                         continue;
                     }
@@ -773,21 +1129,20 @@ fn tokenize_shell_for_routing(
                         had_subst = true;
                         if bytes.get(i + 2) == Some(&b'(') {
                             let (next_i, sub_req) =
-                                scan_arith_expr(bytes, i + 3, custom_devices, depth + 1);
+                                scan_arith_expr(script, i + 3, custom_device_paths, depth + 1);
                             if sub_req {
-                                requires_os = true;
+                                return true;
                             }
                             i = next_i;
                         } else {
                             let (sub_end, next_i) =
-                                scan_command_substitution(bytes, i + 2, depth + 1);
-                            let sub_src = String::from_utf8_lossy(&bytes[i + 2..sub_end]);
+                                scan_command_substitution(script, i + 2, depth + 1);
                             if script_requires_os_sandbox_inner(
-                                &sub_src,
-                                custom_devices,
+                                &script[i + 2..sub_end],
+                                custom_device_paths,
                                 depth + 1,
                             ) {
-                                requires_os = true;
+                                return true;
                             }
                             i = next_i;
                         }
@@ -795,14 +1150,18 @@ fn tokenize_shell_for_routing(
                     }
                     if bytes[i] == b'`' {
                         had_subst = true;
-                        let (sub_src, next_i) = scan_backtick_substitution(bytes, i + 1);
-                        if script_requires_os_sandbox_inner(&sub_src, custom_devices, depth + 1) {
-                            requires_os = true;
+                        let (sub_src, next_i) = scan_backtick_substitution(script, i + 1);
+                        if script_requires_os_sandbox_inner(
+                            &sub_src,
+                            custom_device_paths,
+                            depth + 1,
+                        ) {
+                            return true;
                         }
                         i = next_i;
                         continue;
                     }
-                    word.push(bytes[i]);
+                    scratch.push(bytes[i]);
                     i += 1;
                 }
                 if i < len {
@@ -819,7 +1178,7 @@ fn tokenize_shell_for_routing(
                 if !seen_eq {
                     quoted_before_eq = true;
                 }
-                word.push(bytes[i + 1]);
+                scratch.push(bytes[i + 1]);
                 i += 2;
                 continue;
             }
@@ -827,204 +1186,28 @@ fn tokenize_shell_for_routing(
             if c == b'=' {
                 seen_eq = true;
             }
-            word.push(c);
+            scratch.push(c);
             i += 1;
         }
 
-        if !word.is_empty() || had_quote || had_subst {
-            let value = String::from_utf8_lossy(&word).into_owned();
-            let quoted_direct_kernel = only_quoted
-                && had_quote
-                && (value.starts_with("/proc/")
-                    || value.starts_with("/sys/")
-                    || value.starts_with("/dev/"));
-            if (!only_quoted || quoted_direct_kernel)
-                && references_os_kernel_path(&value, custom_devices)
-            {
-                requires_os = true;
-            }
-            tokens.push(ShellToken::Word {
-                value,
-                quoted: had_quote,
-                env_assignable: !quoted_before_eq,
-            });
-        }
-    }
-
-    (tokens, requires_os)
-}
-
-fn skip_redir(tokens: &[ShellToken], i: usize) -> usize {
-    if matches!(tokens.get(i + 1), Some(ShellToken::Word { .. })) {
-        i + 2
-    } else {
-        i + 1
-    }
-}
-
-fn next_non_redir_idx(tokens: &[ShellToken], mut i: usize) -> usize {
-    while i < tokens.len() {
-        if matches!(tokens[i], ShellToken::Redir) {
-            i = skip_redir(tokens, i);
-        } else {
-            break;
-        }
-    }
-    i
-}
-
-fn is_os_git_invocation(tokens: &[ShellToken], git_idx: usize) -> bool {
-    let mut i = git_idx + 1;
-    while i < tokens.len() {
-        match &tokens[i] {
-            ShellToken::Sep => return false,
-            ShellToken::Redir => {
-                i = skip_redir(tokens, i);
-                continue;
-            }
-            ShellToken::Word { value, .. } => {
-                let val = value.as_str();
-                if GIT_FLAGS_WITH_ARG.contains(&val) {
-                    let arg_idx = next_non_redir_idx(tokens, i + 1);
-                    if matches!(tokens.get(arg_idx), Some(ShellToken::Word { .. })) {
-                        i = arg_idx + 1;
-                    } else {
-                        return false;
-                    }
-                    continue;
-                }
-                if val.starts_with('-') {
-                    i += 1;
-                    continue;
-                }
-                if OS_GIT_WRITE_SUBCOMMANDS.contains(&val) {
-                    return true;
-                }
-                if val == "remote" {
-                    let next_idx = next_non_redir_idx(tokens, i + 1);
-                    if let Some(ShellToken::Word { value: next, .. }) = tokens.get(next_idx)
-                        && OS_GIT_REMOTE_WRITE_SUBCOMMANDS.contains(&next.as_str())
-                    {
-                        return true;
-                    }
-                }
-                return false;
-            }
-        }
-    }
-    false
-}
-
-fn tokens_require_os_sandbox(tokens: &[ShellToken]) -> bool {
-    let mut at_command_start = true;
-    let mut active_wrapper: Option<PrefixWrapper> = None;
-    let mut i = 0usize;
-
-    while i < tokens.len() {
-        match &tokens[i] {
-            ShellToken::Sep => {
-                at_command_start = true;
-                active_wrapper = None;
-                i += 1;
-                continue;
-            }
-            ShellToken::Redir => {
-                i = skip_redir(tokens, i);
-                continue;
-            }
-            ShellToken::Word {
-                value,
-                quoted,
-                env_assignable,
-            } => {
-                if !at_command_start {
-                    i += 1;
-                    continue;
-                }
-
-                let val = value.as_str();
-
-                if let Some(wrapper) = active_wrapper {
-                    if val == "--" {
-                        active_wrapper = None;
-                        i += 1;
-                        continue;
-                    }
-                    if wrapper.takes_flag_arg(val) {
-                        let arg_idx = next_non_redir_idx(tokens, i + 1);
-                        if matches!(tokens.get(arg_idx), Some(ShellToken::Word { .. })) {
-                            i = arg_idx + 1;
-                        } else {
-                            i = arg_idx;
-                        }
-                        continue;
-                    }
-                    if val.starts_with('-') {
-                        i += 1;
-                        continue;
-                    }
-                    if *env_assignable
-                        && matches!(wrapper, PrefixWrapper::Env | PrefixWrapper::Sudo)
-                        && is_env_assignment(val)
-                    {
-                        i += 1;
-                        continue;
-                    }
-                    active_wrapper = None;
-                }
-
-                if *env_assignable && is_env_assignment(val) {
-                    i += 1;
-                    continue;
-                }
-
-                let base = command_basename(val);
-                if !*quoted && SHELL_COMMAND_PREFIX_KEYWORDS.contains(&base) {
-                    i += 1;
-                    continue;
-                }
-                if !*quoted
-                    && let Some(wrapper) = PrefixWrapper::from_command(base)
-                {
-                    active_wrapper = Some(wrapper);
-                    i += 1;
-                    continue;
-                }
-
-                if OS_SANDBOX_COMMANDS.contains(&base) {
-                    return true;
-                }
-                if base == "git" && is_os_git_invocation(tokens, i) {
-                    return true;
-                }
-
-                at_command_start = false;
-                i += 1;
+        if !scratch.is_empty() || had_quote || had_subst {
+            let val: Cow<'_, str> = match std::str::from_utf8(&scratch) {
+                Ok(s) => Cow::Borrowed(s),
+                Err(_) => String::from_utf8_lossy(&scratch),
+            };
+            if state.on_word(
+                val.as_ref(),
+                had_quote,
+                only_quoted,
+                !quoted_before_eq,
+                custom_device_paths,
+            ) {
+                return true;
             }
         }
     }
 
     false
-}
-
-fn script_requires_os_sandbox_inner(
-    script: &str,
-    custom_devices: &HashSet<&str>,
-    depth: usize,
-) -> bool {
-    if depth > MAX_SUBST_DEPTH {
-        return false;
-    }
-    let (tokens, sub_requires_os) = tokenize_shell_for_routing(script, custom_devices, depth);
-    if sub_requires_os {
-        return true;
-    }
-    tokens_require_os_sandbox(&tokens)
-}
-
-fn script_requires_os_sandbox(script: &str, custom_device_paths: &[&str]) -> bool {
-    let custom_devices: HashSet<&str> = custom_device_paths.iter().copied().collect();
-    script_requires_os_sandbox_inner(script, &custom_devices, 0)
 }
 
 /// Decide whether an `auto`-routed shell script should start in the Core Sandbox (`Bash`)
@@ -1036,16 +1219,13 @@ pub fn select_shell_route_with_devices(
     custom_device_paths: &[&str],
 ) -> ShellRoute {
     let trimmed = script.trim();
-    if has_explicit_os_directive(trimmed) {
-        return ShellRoute::Os;
+    if let Some(explicit) = parse_explicit_directive(trimmed) {
+        return explicit;
     }
-    if has_explicit_core_directive(trimmed) {
+    if !posix_os_available || trimmed.is_empty() {
         return ShellRoute::Bash;
     }
-    if !posix_os_available {
-        return ShellRoute::Bash;
-    }
-    if script_requires_os_sandbox(trimmed, custom_device_paths) {
+    if script_requires_os_sandbox_inner(trimmed, custom_device_paths, 0) {
         return ShellRoute::Os;
     }
     ShellRoute::Bash
@@ -1080,40 +1260,34 @@ pub fn wrap_non_shell_shebang_script(script: &str) -> Option<String> {
     if first_line.is_empty() || first_line == "core" || first_line == "os" {
         return None;
     }
-    let tokens: Vec<&str> = first_line.split_ascii_whitespace().collect();
-    if tokens.is_empty() {
-        return None;
-    }
-    let mut cmd = command_basename(tokens[0]);
+    let mut iter = first_line.split_ascii_whitespace();
+    let mut cmd = command_basename(iter.next()?);
     if cmd == "env" {
-        let mut idx = 1usize;
         let mut end_of_opts = false;
-        while idx < tokens.len() {
-            let tok = tokens[idx];
+        let mut resolved = None;
+        while let Some(tok) = iter.next() {
             if !end_of_opts {
                 if tok == "--" {
                     end_of_opts = true;
-                    idx += 1;
                     continue;
                 }
                 if matches!(tok, "-u" | "-C" | "--unset" | "--chdir") {
-                    idx += 2;
+                    let _ = iter.next();
                     continue;
                 }
                 if tok.starts_with('-') {
-                    idx += 1;
                     continue;
                 }
             }
             if is_env_assignment(tok) {
-                idx += 1;
                 continue;
             }
+            resolved = Some(command_basename(tok));
             break;
         }
-        cmd = command_basename(tokens.get(idx)?);
+        cmd = resolved?;
     }
-    if cmd.is_empty() || SHELL_INTERPRETERS.contains(&cmd) {
+    if cmd.is_empty() || is_shell_interpreter(cmd) {
         return None;
     }
 
@@ -1403,5 +1577,65 @@ mod tests {
             select_shell_route("cat /work/src/dev/driver.rs", true),
             ShellRoute::Bash
         );
+    }
+
+    #[test]
+    fn streaming_router_handles_quoted_paths_process_subst_heredocs_and_short_circuit() {
+        // Direct quoted kernel paths route to OS; prose containing them stays on Bash.
+        assert_eq!(select_shell_route("cat '/proc/cpuinfo'", true), ShellRoute::Os);
+        assert_eq!(select_shell_route("cat \"/sys/kernel/osrelease\"", true), ShellRoute::Os);
+        assert_eq!(select_shell_route("echo '/dev/null'", true), ShellRoute::Bash);
+        assert_eq!(select_shell_route("echo '/dev/loop0'", true), ShellRoute::Os);
+        assert_eq!(select_shell_route("echo 'read /proc/cpuinfo'", true), ShellRoute::Bash);
+
+        // Multiple custom devices + mixed /dev/ and /proc/ in one token.
+        assert_eq!(
+            select_shell_route_with_devices(
+                "cat /dev/custom0 /dev/custom1",
+                true,
+                &["/dev/custom0", "/dev/custom1"]
+            ),
+            ShellRoute::Bash
+        );
+        assert_eq!(
+            select_shell_route_with_devices(
+                "echo /dev/custom0=/proc/1",
+                true,
+                &["/dev/custom0"]
+            ),
+            ShellRoute::Os
+        );
+
+        // Process substitutions `<(cmd)` and `>(cmd)`.
+        assert_eq!(select_shell_route("diff <(ps) <(echo a)", true), ShellRoute::Os);
+        assert_eq!(select_shell_route("diff <(ls) <(echo a) ps", true), ShellRoute::Bash);
+
+        // Tab-stripped heredoc `<<-EOF` ignores OS commands inside body.
+        assert_eq!(
+            select_shell_route("cat <<-EOF\n\tapt-get update\n\t/proc/cpuinfo\n\tEOF\necho ok", true),
+            ShellRoute::Bash
+        );
+
+        // Mid-command redirections between wrapper flags and target command.
+        assert_eq!(
+            select_shell_route("env -u 2>/dev/null FOO make", true),
+            ShellRoute::Os
+        );
+        assert_eq!(
+            select_shell_route("env -u 2>/dev/null ps echo ok", true),
+            ShellRoute::Bash
+        );
+
+        // Separator immediately after `git -C` resets git state cleanly.
+        assert_eq!(select_shell_route("git -C; ps", true), ShellRoute::Os);
+        assert_eq!(select_shell_route("git -C; echo commit", true), ShellRoute::Bash);
+        assert_eq!(select_shell_route("git remote -v", true), ShellRoute::Bash);
+
+        // Env assignment with quoted value still skips to command position.
+        assert_eq!(select_shell_route("FOO=\"bar\" make all", true), ShellRoute::Os);
+        assert_eq!(select_shell_route("FOO='bar' echo make", true), ShellRoute::Bash);
+
+        // Redirect targeting an OS device still triggers OS routing.
+        assert_eq!(select_shell_route("echo hi >/dev/loop0", true), ShellRoute::Os);
     }
 }
