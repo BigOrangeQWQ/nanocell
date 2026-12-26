@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -345,6 +345,69 @@ impl WhiteoutIndex {
     }
 }
 
+/// Lock-free atomic empty-state flags shared between [`SqliteVfs`] and [`SqliteVfsCore`].
+///
+/// For in-memory SQLite DBs (including the default `OverlayVfs` CoW upper layer and default
+/// root mounts), concurrent `&self` readers can inspect clean/empty state via `Acquire` atomic
+/// loads without acquiring the `SqliteVfsCore` mutex.
+struct SqliteFastFlags {
+    is_memory: bool,
+    non_root_nodes_cache: AtomicU8,
+    whiteouts_cache: AtomicU8,
+    symlinks_cache: AtomicU8,
+}
+
+impl SqliteFastFlags {
+    fn new(is_memory: bool) -> Self {
+        let init = if is_memory { CACHE_FALSE } else { CACHE_UNKNOWN };
+        Self {
+            is_memory,
+            non_root_nodes_cache: AtomicU8::new(init),
+            whiteouts_cache: AtomicU8::new(init),
+            symlinks_cache: AtomicU8::new(init),
+        }
+    }
+
+    #[inline]
+    fn fast_has_non_root_nodes(&self) -> Option<bool> {
+        if !self.is_memory {
+            return None;
+        }
+        match self.non_root_nodes_cache.load(Ordering::Acquire) {
+            CACHE_FALSE => Some(false),
+            CACHE_TRUE => Some(true),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn fast_has_whiteouts(&self) -> Option<bool> {
+        if !self.is_memory {
+            return None;
+        }
+        match self.whiteouts_cache.load(Ordering::Acquire) {
+            CACHE_FALSE => Some(false),
+            CACHE_TRUE => Some(true),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn fast_has_symlinks(&self) -> Option<bool> {
+        if !self.is_memory {
+            return None;
+        }
+        if self.non_root_nodes_cache.load(Ordering::Acquire) == CACHE_FALSE {
+            return Some(false);
+        }
+        match self.symlinks_cache.load(Ordering::Acquire) {
+            CACHE_FALSE => Some(false),
+            CACHE_TRUE => Some(true),
+            _ => None,
+        }
+    }
+}
+
 struct SqliteVfsCore {
     conn: Connection,
     is_memory: bool,
@@ -353,9 +416,7 @@ struct SqliteVfsCore {
     open_inode_refs: HashMap<i64, usize>,
     tx_depth: usize,
     /// Fast-path empty-state hints (validated via `PRAGMA data_version` on file-backed DBs).
-    non_root_nodes_cache: AtomicU8,
-    whiteouts_cache: AtomicU8,
-    symlinks_cache: AtomicU8,
+    flags: Arc<SqliteFastFlags>,
     /// Lazy O(1) quota counters (validated against `PRAGMA data_version` for file-backed DBs).
     cached_node_count: Cell<Option<usize>>,
     cached_total_file_size: Cell<Option<u64>>,
@@ -380,6 +441,9 @@ struct SqliteVfsCore {
     whiteout_index: RefCell<Option<WhiteoutIndex>>,
     /// Zero-SQL in-memory snapshots taken while an in-memory DB has no non-root nodes and no whiteouts.
     empty_snapshots: HashMap<String, SnapshotInfo>,
+    /// Zero-JSON, zero-WAL in-memory ephemeral snapshots (for internal `__nanocell_*` guards)
+    /// that avoid serializing `tree_json` and writing/deleting rows in `vfs_snapshots`.
+    ephemeral_snapshots: HashMap<String, (SnapshotInfo, SnapshotPayload)>,
 }
 
 impl SqliteVfsCore {
@@ -412,6 +476,7 @@ impl SqliteVfsCore {
         }
         conn.execute_batch(VFS_SCHEMA_SQL)?;
 
+        let flags = Arc::new(SqliteFastFlags::new(is_memory));
         let mut vfs = Self {
             conn,
             is_memory,
@@ -419,9 +484,7 @@ impl SqliteVfsCore {
             quota: opts.quota,
             open_inode_refs: HashMap::new(),
             tx_depth: 0,
-            non_root_nodes_cache: AtomicU8::new(if is_memory { CACHE_FALSE } else { CACHE_UNKNOWN }),
-            whiteouts_cache: AtomicU8::new(if is_memory { CACHE_FALSE } else { CACHE_UNKNOWN }),
-            symlinks_cache: AtomicU8::new(if is_memory { CACHE_FALSE } else { CACHE_UNKNOWN }),
+            flags,
             cached_node_count: Cell::new(None),
             cached_total_file_size: Cell::new(None),
             cached_data_version: Cell::new(None),
@@ -434,6 +497,7 @@ impl SqliteVfsCore {
             last_write_node: RefCell::new(None),
             whiteout_index: RefCell::new(None),
             empty_snapshots: HashMap::new(),
+            ephemeral_snapshots: HashMap::new(),
         };
 
         if let Some(existing) = vfs.get_meta("chunk_size")? {
@@ -532,17 +596,23 @@ impl SqliteVfsCore {
 
     #[inline]
     fn invalidate_nodes_cache(&self) {
-        self.non_root_nodes_cache
-            .store(CACHE_UNKNOWN, Ordering::Relaxed);
+        self.flags
+            .non_root_nodes_cache
+            .store(CACHE_UNKNOWN, Ordering::Release);
         self.invalidate_lookup_cache();
     }
 
     #[inline]
     fn invalidate_all_caches(&self) {
-        self.non_root_nodes_cache
-            .store(CACHE_UNKNOWN, Ordering::Relaxed);
-        self.whiteouts_cache.store(CACHE_UNKNOWN, Ordering::Relaxed);
-        self.symlinks_cache.store(CACHE_UNKNOWN, Ordering::Relaxed);
+        self.flags
+            .non_root_nodes_cache
+            .store(CACHE_UNKNOWN, Ordering::Release);
+        self.flags
+            .whiteouts_cache
+            .store(CACHE_UNKNOWN, Ordering::Release);
+        self.flags
+            .symlinks_cache
+            .store(CACHE_UNKNOWN, Ordering::Release);
         self.cached_node_count.set(None);
         self.cached_total_file_size.set(None);
         if !self.is_memory {
@@ -604,13 +674,13 @@ impl SqliteVfsCore {
             let (path, kind) = row?;
             idx.insert(path, kind);
         }
-        self.whiteouts_cache.store(
+        self.flags.whiteouts_cache.store(
             if idx.entries.is_empty() {
                 CACHE_FALSE
             } else {
                 CACHE_TRUE
             },
-            Ordering::Relaxed,
+            Ordering::Release,
         );
         *self.whiteout_index.borrow_mut() = Some(idx);
         Ok(())
@@ -661,7 +731,7 @@ impl SqliteVfsCore {
     }
 
     pub(crate) fn has_non_root_nodes_synced(&self) -> VfsResult<bool> {
-        match self.non_root_nodes_cache.load(Ordering::Relaxed) {
+        match self.flags.non_root_nodes_cache.load(Ordering::Acquire) {
             CACHE_FALSE => return Ok(false),
             CACHE_TRUE => return Ok(true),
             _ => {}
@@ -673,9 +743,9 @@ impl SqliteVfsCore {
             .query_row(params![ROOT_INO], |r| r.get::<_, i64>(0))
             .optional()?
             .is_some();
-        self.non_root_nodes_cache.store(
+        self.flags.non_root_nodes_cache.store(
             if exists { CACHE_TRUE } else { CACHE_FALSE },
-            Ordering::Relaxed,
+            Ordering::Release,
         );
         Ok(exists)
     }
@@ -690,10 +760,10 @@ impl SqliteVfsCore {
     /// Returns `true` if any symlink node exists in this SQLite VFS (zero-SQL O(1) fast path).
     pub fn has_symlinks(&self) -> VfsResult<bool> {
         self.sync_external_cache()?;
-        if self.non_root_nodes_cache.load(Ordering::Relaxed) == CACHE_FALSE {
+        if self.flags.non_root_nodes_cache.load(Ordering::Acquire) == CACHE_FALSE {
             return Ok(false);
         }
-        match self.symlinks_cache.load(Ordering::Relaxed) {
+        match self.flags.symlinks_cache.load(Ordering::Acquire) {
             CACHE_FALSE => return Ok(false),
             CACHE_TRUE => return Ok(true),
             _ => {}
@@ -705,9 +775,9 @@ impl SqliteVfsCore {
             .query_row([], |r| r.get::<_, i64>(0))
             .optional()?
             .is_some();
-        self.symlinks_cache.store(
+        self.flags.symlinks_cache.store(
             if exists { CACHE_TRUE } else { CACHE_FALSE },
-            Ordering::Relaxed,
+            Ordering::Release,
         );
         Ok(exists)
     }
@@ -1103,7 +1173,7 @@ impl SqliteVfsCore {
     }
 
     fn reclaim_unreferenced_blobs_inline(&self) -> VfsResult<()> {
-        let has_snapshots = {
+        let has_snapshots = !self.ephemeral_snapshots.is_empty() || {
             let mut stmt = self
                 .conn
                 .prepare_cached("SELECT 1 FROM vfs_snapshots LIMIT 1")?;
@@ -1158,6 +1228,15 @@ impl SqliteVfsCore {
                     }
                 }
             }
+            for (_, payload) in self.ephemeral_snapshots.values() {
+                for node in payload.nodes.values() {
+                    if let Some(chunks) = &node.chunks {
+                        for ch in chunks {
+                            ins.execute(params![ch.hash])?;
+                        }
+                    }
+                }
+            }
         }
         let mut del = self.conn.prepare_cached(
             "DELETE FROM vfs_blobs
@@ -1182,7 +1261,7 @@ impl SqliteVfsCore {
             return Ok(());
         }
         // Fast check: only inspect physical `vfs_blobs` when there are snapshots or pending orphans.
-        if self.pending_orphan_bytes.get() == 0 {
+        if self.pending_orphan_bytes.get() == 0 && self.ephemeral_snapshots.is_empty() {
             let has_snaps = {
                 let mut stmt = self
                     .conn
@@ -1445,10 +1524,13 @@ impl SqliteVfsCore {
             now,
             rev
         ])?;
-        self.non_root_nodes_cache
-            .store(CACHE_TRUE, Ordering::Relaxed);
+        self.flags
+            .non_root_nodes_cache
+            .store(CACHE_TRUE, Ordering::Release);
         if file_type == FileType::Symlink {
-            self.symlinks_cache.store(CACHE_TRUE, Ordering::Relaxed);
+            self.flags
+                .symlinks_cache
+                .store(CACHE_TRUE, Ordering::Release);
         }
         self.adjust_cached_node_count(1);
         if file_type == FileType::File {
@@ -2046,10 +2128,15 @@ impl SqliteVfsCore {
             )?;
             this.open_inode_refs.clear();
             this.invalidate_all_caches();
-            this.non_root_nodes_cache
-                .store(CACHE_FALSE, Ordering::Relaxed);
-            this.whiteouts_cache.store(CACHE_FALSE, Ordering::Relaxed);
-            this.symlinks_cache.store(CACHE_FALSE, Ordering::Relaxed);
+            this.flags
+                .non_root_nodes_cache
+                .store(CACHE_FALSE, Ordering::Release);
+            this.flags
+                .whiteouts_cache
+                .store(CACHE_FALSE, Ordering::Release);
+            this.flags
+                .symlinks_cache
+                .store(CACHE_FALSE, Ordering::Release);
             this.cached_node_count.set(Some(1));
             this.cached_total_file_size.set(Some(0));
             if this.quota.max_total_size.is_some() {
@@ -2539,6 +2626,9 @@ impl SqliteVfsCore {
                 whiteouts: Vec::new(),
             });
         }
+        if let Some((_, payload)) = self.ephemeral_snapshots.get(snapshot_id) {
+            return Ok(payload.clone());
+        }
         let mut stmt = self
             .conn
             .prepare_cached("SELECT tree_json FROM vfs_snapshots WHERE id = ?1")?;
@@ -2576,7 +2666,9 @@ impl SqliteVfsCore {
              ON CONFLICT(path) DO UPDATE SET kind = excluded.kind, rev = excluded.rev, created_at = excluded.created_at",
         )?;
         stmt.execute(params![norm, kind.as_str(), rev, now])?;
-        self.whiteouts_cache.store(CACHE_TRUE, Ordering::Relaxed);
+        self.flags
+            .whiteouts_cache
+            .store(CACHE_TRUE, Ordering::Release);
         if let Some(idx) = self.whiteout_index.borrow_mut().as_mut() {
             idx.insert(norm, kind);
         }
@@ -2595,9 +2687,13 @@ impl SqliteVfsCore {
             cleared_empty = idx.entries.is_empty();
         }
         if cleared_empty {
-            self.whiteouts_cache.store(CACHE_FALSE, Ordering::Relaxed);
+            self.flags
+                .whiteouts_cache
+                .store(CACHE_FALSE, Ordering::Release);
         } else if self.whiteout_index.borrow().is_none() {
-            self.whiteouts_cache.store(CACHE_UNKNOWN, Ordering::Relaxed);
+            self.flags
+                .whiteouts_cache
+                .store(CACHE_UNKNOWN, Ordering::Release);
         }
         Ok(())
     }
@@ -2606,7 +2702,9 @@ impl SqliteVfsCore {
         let norm = normalize_path_cow(prefix)?;
         if norm == "/" {
             self.conn.execute("DELETE FROM vfs_whiteouts", [])?;
-            self.whiteouts_cache.store(CACHE_FALSE, Ordering::Relaxed);
+            self.flags
+                .whiteouts_cache
+                .store(CACHE_FALSE, Ordering::Release);
             if let Some(idx) = self.whiteout_index.borrow_mut().as_mut() {
                 idx.entries.clear();
                 idx.child_whiteouts.clear();
@@ -2625,9 +2723,13 @@ impl SqliteVfsCore {
             cleared_empty = idx.entries.is_empty();
         }
         if cleared_empty {
-            self.whiteouts_cache.store(CACHE_FALSE, Ordering::Relaxed);
+            self.flags
+                .whiteouts_cache
+                .store(CACHE_FALSE, Ordering::Release);
         } else if self.whiteout_index.borrow().is_none() {
-            self.whiteouts_cache.store(CACHE_UNKNOWN, Ordering::Relaxed);
+            self.flags
+                .whiteouts_cache
+                .store(CACHE_UNKNOWN, Ordering::Release);
         }
         Ok(())
     }
@@ -2655,7 +2757,7 @@ impl SqliteVfsCore {
     }
 
     pub(crate) fn has_whiteouts_synced(&self) -> VfsResult<bool> {
-        match self.whiteouts_cache.load(Ordering::Relaxed) {
+        match self.flags.whiteouts_cache.load(Ordering::Acquire) {
             CACHE_FALSE => return Ok(false),
             CACHE_TRUE => return Ok(true),
             _ => {}
@@ -2664,9 +2766,9 @@ impl SqliteVfsCore {
             .conn
             .prepare_cached("SELECT 1 FROM vfs_whiteouts LIMIT 1")?;
         let exists = stmt.query_row([], |r| r.get::<_, i64>(0)).optional()?.is_some();
-        self.whiteouts_cache.store(
+        self.flags.whiteouts_cache.store(
             if exists { CACHE_TRUE } else { CACHE_FALSE },
-            Ordering::Relaxed,
+            Ordering::Release,
         );
         Ok(exists)
     }
@@ -2788,7 +2890,7 @@ impl SqliteVfsCore {
         src_node: &NodeRow,
         dst: &str,
         depth: usize,
-    ) -> VfsResult<()> {
+    ) -> VfsResult<u64> {
         if depth > MAX_SYMLINK_DEPTH {
             return Err(
                 VfsError::new(VfsErrorCode::Eloop, "too many levels of symbolic links")
@@ -2820,13 +2922,13 @@ impl SqliteVfsCore {
             let rev =
                 self.next_rev_raw(&canonical_path, VfsChangeOp::Modify, FileType::File, now)?;
             if ino != src_node.ino {
-                {
+                if existing_node.size > 0 {
                     let mut del = self
                         .conn
                         .prepare_cached("DELETE FROM vfs_chunks WHERE ino = ?1")?;
                     del.execute(params![ino])?;
                 }
-                {
+                if src_size > 0 {
                     let mut ins = self.conn.prepare_cached(
                         "INSERT INTO vfs_chunks (ino, chunk_idx, hash, length)
                          SELECT ?1, chunk_idx, hash, length FROM vfs_chunks WHERE ino = ?2",
@@ -2856,7 +2958,10 @@ impl SqliteVfsCore {
             });
             self.clear_last_write_node_if(ino);
             self.adjust_cached_total_file_size(existing_node.size, src_size);
-            return Ok(());
+            if ino != src_node.ino && existing_node.size > 0 {
+                self.note_orphan_bytes(existing_node.size)?;
+            }
+            return Ok(src_size);
         }
 
         self.check_size_quota(src_size, 0, &canonical_path)?;
@@ -2868,7 +2973,7 @@ impl SqliteVfsCore {
             )?;
             ins.execute(params![parent_node.ino, name, dst_ino])?;
         }
-        {
+        if src_size > 0 {
             let mut ins = self.conn.prepare_cached(
                 "INSERT INTO vfs_chunks (ino, chunk_idx, hash, length)
                  SELECT ?1, chunk_idx, hash, length FROM vfs_chunks WHERE ino = ?2",
@@ -2881,7 +2986,247 @@ impl SqliteVfsCore {
             )?;
             upd_p.execute(params![now, now, rev, parent_node.ino])?;
         }
+        Ok(src_size)
+    }
+
+    /// Write raw bytes into `dst_ino` inside an already-open SQLite transaction, updating
+    /// `cur_dst_size` in place so sequential unaligned slices preserve partial chunks.
+    fn write_bytes_to_inode_tx(
+        &self,
+        dst_ino: i64,
+        cur_dst_size: &mut u64,
+        offset: u64,
+        data: &[u8],
+    ) -> VfsResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end_off = offset + data.len() as u64;
+        let old_size = *cur_dst_size;
+        let new_size = old_size.max(end_off);
+        let cs = self.chunk_size as u64;
+        let start_chunk = offset / cs;
+        let end_chunk = (end_off - 1) / cs;
+
+        let mut blob_ins = self.conn.prepare_cached(
+            "INSERT OR IGNORE INTO vfs_blobs (hash, size, data) VALUES (?1, ?2, ?3)",
+        )?;
+        let mut read_chunk_stmt = self.conn.prepare_cached(
+            "SELECT b.data FROM vfs_chunks c JOIN vfs_blobs b ON b.hash = c.hash WHERE c.ino = ?1 AND c.chunk_idx = ?2",
+        )?;
+        let mut upsert = self.conn.prepare_cached(
+            "INSERT INTO vfs_chunks (ino, chunk_idx, hash, length) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(ino, chunk_idx) DO UPDATE SET hash = excluded.hash, length = excluded.length",
+        )?;
+        let mut scratch: Vec<u8> = Vec::new();
+
+        for idx in start_chunk..=end_chunk {
+            let chunk_base = idx * cs;
+            let target_len = cs.min(new_size - chunk_base) as usize;
+            let write_start = offset.saturating_sub(chunk_base) as usize;
+            let write_end = (end_off - chunk_base).min(target_len as u64) as usize;
+            let src_start = (chunk_base + write_start as u64 - offset) as usize;
+            let copy_len = write_end - write_start;
+
+            if write_start == 0 && write_end == target_len {
+                let slice = &data[src_start..src_start + copy_len];
+                self.put_chunk_blob_with_stmt(&mut blob_ins, slice, |hash_str| {
+                    upsert.execute(params![dst_ino, idx as i64, hash_str, slice.len() as i64])?;
+                    Ok(())
+                })?;
+            } else {
+                scratch.clear();
+                scratch.resize(target_len, 0);
+                if chunk_base < old_size {
+                    let _ = read_chunk_stmt
+                        .query_row(params![dst_ino, idx as i64], |r| {
+                            let existing = r.get_ref(0)?.as_blob()?;
+                            let copy_n = existing.len().min(target_len);
+                            scratch[..copy_n].copy_from_slice(&existing[..copy_n]);
+                            Ok(())
+                        })
+                        .optional()?;
+                }
+                scratch[write_start..write_end]
+                    .copy_from_slice(&data[src_start..src_start + copy_len]);
+                self.put_chunk_blob_with_stmt(&mut blob_ins, &scratch, |hash_str| {
+                    upsert.execute(params![
+                        dst_ino,
+                        idx as i64,
+                        hash_str,
+                        scratch.len() as i64
+                    ])?;
+                    Ok(())
+                })?;
+            }
+        }
+        *cur_dst_size = new_size;
         Ok(())
+    }
+
+    fn copy_inode_range_tx(
+        &self,
+        src_node: &NodeRow,
+        src_off: u64,
+        dst_node: &NodeRow,
+        dst_off: u64,
+        len: u64,
+        change_path: &str,
+        syscall: &str,
+    ) -> VfsResult<u64> {
+        if src_node.file_type == FileType::Dir || dst_node.file_type == FileType::Dir {
+            return Err(
+                VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                    .with_syscall(syscall),
+            );
+        }
+        if src_off > MAX_SAFE_OFFSET || dst_off > MAX_SAFE_OFFSET {
+            return Err(VfsError::new(
+                VfsErrorCode::Efbig,
+                "copy_file_range offset exceeds safe integer range",
+            )
+            .with_syscall(syscall));
+        }
+        if len == 0 || src_off >= src_node.size {
+            return Ok(0);
+        }
+        let to_copy = len.min(src_node.size - src_off);
+        let dst_end = dst_off.checked_add(to_copy).ok_or_else(|| {
+            VfsError::new(
+                VfsErrorCode::Efbig,
+                "copy_file_range offset + length exceeds safe integer range",
+            )
+            .with_syscall(syscall)
+        })?;
+        if dst_end > MAX_SAFE_OFFSET {
+            return Err(VfsError::new(
+                VfsErrorCode::Efbig,
+                "copy_file_range offset + length exceeds safe integer range",
+            )
+            .with_syscall(syscall));
+        }
+        if src_node.ino == dst_node.ino {
+            let src_end = src_off + to_copy;
+            if src_end > dst_off && src_off < dst_end {
+                return Err(VfsError::new(
+                    VfsErrorCode::Einval,
+                    "overlapping copy_file_range on same file",
+                )
+                .with_syscall(syscall));
+            }
+        }
+
+        let old_dst_size = dst_node.size;
+        let new_dst_size = old_dst_size.max(dst_end);
+        self.check_size_quota(new_dst_size, old_dst_size, change_path)?;
+
+        let cs = self.chunk_size as u64;
+        if src_off == 0 && dst_off == 0 && to_copy == src_node.size && old_dst_size <= to_copy {
+            // Fast path 1: whole-file O(1) CAS chunk reflink (0 blob reads/writes/hashes).
+            if old_dst_size > 0 {
+                let mut del = self
+                    .conn
+                    .prepare_cached("DELETE FROM vfs_chunks WHERE ino = ?1")?;
+                del.execute(params![dst_node.ino])?;
+            }
+            let mut ins = self.conn.prepare_cached(
+                "INSERT INTO vfs_chunks (ino, chunk_idx, hash, length)
+                 SELECT ?1, chunk_idx, hash, length FROM vfs_chunks WHERE ino = ?2",
+            )?;
+            ins.execute(params![dst_node.ino, src_node.ino])?;
+        } else if src_off.is_multiple_of(cs) && dst_off.is_multiple_of(cs) {
+            // Fast path 2: chunk-aligned CAS range reflink (0 blob copies for all full chunks
+            // plus the final partial chunk when extending/replacing up to EOF).
+            let src_start_idx = src_off / cs;
+            let dst_start_idx = dst_off / cs;
+            let idx_delta = (dst_start_idx as i64) - (src_start_idx as i64);
+            let full_chunks = to_copy / cs;
+            let tail_bytes = to_copy % cs;
+            let tail_is_cas =
+                tail_bytes > 0 && src_off + to_copy == src_node.size && dst_end >= old_dst_size;
+            let cas_chunks = full_chunks + u64::from(tail_is_cas);
+
+            if cas_chunks > 0 {
+                let src_cas_end = src_start_idx + cas_chunks - 1;
+                let dst_cas_end = dst_start_idx + cas_chunks - 1;
+                if dst_off < old_dst_size {
+                    let mut del = self.conn.prepare_cached(
+                        "DELETE FROM vfs_chunks WHERE ino = ?1 AND chunk_idx BETWEEN ?2 AND ?3",
+                    )?;
+                    del.execute(params![
+                        dst_node.ino,
+                        dst_start_idx as i64,
+                        dst_cas_end as i64
+                    ])?;
+                }
+                let mut ins = self.conn.prepare_cached(
+                    "INSERT INTO vfs_chunks (ino, chunk_idx, hash, length)
+                     SELECT ?1, chunk_idx + ?2, hash, length
+                     FROM vfs_chunks
+                     WHERE ino = ?3 AND chunk_idx BETWEEN ?4 AND ?5",
+                )?;
+                ins.execute(params![
+                    dst_node.ino,
+                    idx_delta,
+                    src_node.ino,
+                    src_start_idx as i64,
+                    src_cas_end as i64
+                ])?;
+            }
+
+            if tail_bytes > 0 && !tail_is_cas {
+                self.check_physical_blob_quota(tail_bytes, change_path)?;
+                let tail_src_off = src_off + full_chunks * cs;
+                let tail_dst_off = dst_off + full_chunks * cs;
+                let mut tail_buf = vec![0u8; tail_bytes as usize];
+                let n = self.read_node_at_into(src_node, tail_src_off, &mut tail_buf)?;
+                let mut cur_size = old_dst_size.max(tail_dst_off);
+                self.write_bytes_to_inode_tx(dst_node.ino, &mut cur_size, tail_dst_off, &tail_buf[..n])?;
+            }
+        } else {
+            // General path: unaligned byte range inside a single atomic SQLite transaction.
+            self.check_physical_blob_quota(to_copy, change_path)?;
+            let step_cap = (to_copy as usize).min(self.chunk_size);
+            let mut buf = vec![0u8; step_cap];
+            let mut cur_size = old_dst_size;
+            let mut copied = 0u64;
+            while copied < to_copy {
+                let step = ((to_copy - copied) as usize).min(buf.len());
+                let n = self.read_node_at_into(src_node, src_off + copied, &mut buf[..step])?;
+                if n == 0 {
+                    break;
+                }
+                self.write_bytes_to_inode_tx(
+                    dst_node.ino,
+                    &mut cur_size,
+                    dst_off + copied,
+                    &buf[..n],
+                )?;
+                copied += n as u64;
+            }
+        }
+
+        let now = now_ms();
+        let rev = self.next_rev_raw(change_path, VfsChangeOp::Modify, FileType::File, now)?;
+        {
+            let mut upd = self.conn.prepare_cached(
+                "UPDATE vfs_nodes SET size = ?1, mtime_ms = ?2, ctime_ms = ?3, rev = ?4 WHERE ino = ?5",
+            )?;
+            upd.execute(params![new_dst_size as i64, now, now, rev, dst_node.ino])?;
+        }
+        self.update_cached_node(dst_node.ino, |n| {
+            n.size = new_dst_size;
+            n.mtime_ms = now;
+            n.ctime_ms = now;
+            n.rev = rev;
+        });
+        self.clear_last_write_node_if(dst_node.ino);
+        self.adjust_cached_total_file_size(old_dst_size, new_dst_size);
+        if dst_off < old_dst_size {
+            let overwritten = old_dst_size.min(dst_end).saturating_sub(dst_off);
+            self.note_orphan_bytes(overwritten)?;
+        }
+        Ok(to_copy)
     }
 }
 
@@ -3308,16 +3653,88 @@ impl SqliteVfsCore {
     }
 
     fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
+        self.copy_file_reflink(src, dst).map(|_| ())
+    }
+
+    fn copy_file_reflink(&mut self, src: &str, dst: &str) -> VfsResult<u64> {
         self.run_tx(|this| {
             let (src_node, _) = this.resolve_node(src, true, 0)?;
             if src_node.file_type == FileType::Dir {
                 return Err(
                     VfsError::new(VfsErrorCode::Eisdir, "cannot copyFile a directory")
                         .with_path(src)
-                        .with_syscall("copyFile"),
+                        .with_syscall("copyFileReflink"),
                 );
             }
             this.copy_file_inner(&src_node, dst, 0)
+        })
+    }
+
+    fn copy_file_range(
+        &mut self,
+        src: &str,
+        src_off: u64,
+        dst: &str,
+        dst_off: u64,
+        len: u64,
+    ) -> VfsResult<u64> {
+        self.run_tx(|this| {
+            let (src_node, _) = this.resolve_node(src, true, 0)?;
+            if src_node.file_type == FileType::Dir {
+                return Err(
+                    VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                        .with_path(src)
+                        .with_syscall("copyFileRange"),
+                );
+            }
+            let (dst_node, dst_canonical) = this.resolve_node(dst, true, 0)?;
+            if dst_node.file_type == FileType::Dir {
+                return Err(
+                    VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                        .with_path(dst)
+                        .with_syscall("copyFileRange"),
+                );
+            }
+            this.copy_inode_range_tx(
+                &src_node,
+                src_off,
+                &dst_node,
+                dst_off,
+                len,
+                &dst_canonical,
+                "copyFileRange",
+            )
+        })
+    }
+
+    fn copy_inode_range(
+        &mut self,
+        src_ino: i64,
+        src_off: u64,
+        dst_ino: i64,
+        dst_off: u64,
+        len: u64,
+    ) -> VfsResult<u64> {
+        self.run_tx(|this| {
+            this.sync_external_cache()?;
+            let src_node = this.get_node(src_ino)?.ok_or_else(|| {
+                VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {src_ino}"))
+                    .with_syscall("copyInodeRange")
+            })?;
+            let dst_node = this.get_node(dst_ino)?.ok_or_else(|| {
+                VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {dst_ino}"))
+                    .with_syscall("copyInodeRange")
+            })?;
+            let change_path = format!("inode:{dst_ino}");
+            this.copy_inode_range_tx(
+                &src_node,
+                src_off,
+                &dst_node,
+                dst_off,
+                len,
+                &change_path,
+                "copyInodeRange",
+            )
         })
     }
 
@@ -3509,7 +3926,11 @@ impl SqliteVfsCore {
     }
 
     fn snapshot(&mut self, name: Option<&str>) -> VfsResult<SnapshotInfo> {
-        if self.is_memory && !self.has_non_root_nodes()? && !self.has_whiteouts()? {
+        let is_ephemeral = name.is_some_and(|n| n.starts_with("__nanocell_"));
+        if (self.is_memory || is_ephemeral)
+            && !self.has_non_root_nodes()?
+            && !self.has_whiteouts()?
+        {
             let id = Uuid::new_v4().to_string();
             let rev = self.get_rev()?;
             let info = SnapshotInfo {
@@ -3520,6 +3941,22 @@ impl SqliteVfsCore {
                 node_count: 0,
             };
             self.empty_snapshots.insert(id, info.clone());
+            return Ok(info);
+        }
+        if is_ephemeral {
+            let id = Uuid::new_v4().to_string();
+            let rev = self.get_rev()?;
+            let created_at = now_ms();
+            let payload = self.capture_tree_payload()?;
+            let node_count = payload.nodes.len();
+            let info = SnapshotInfo {
+                id: id.clone(),
+                name: name.map(|s| s.to_string()),
+                rev,
+                created_at,
+                node_count,
+            };
+            self.ephemeral_snapshots.insert(id, (info.clone(), payload));
             return Ok(info);
         }
         self.run_tx(|this| {
@@ -3566,16 +4003,20 @@ impl SqliteVfsCore {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        if !self.empty_snapshots.is_empty() {
+        if !self.empty_snapshots.is_empty() || !self.ephemeral_snapshots.is_empty() {
             rows.extend(self.empty_snapshots.values().cloned());
+            rows.extend(
+                self.ephemeral_snapshots
+                    .values()
+                    .map(|(info, _)| info.clone()),
+            );
             rows.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.rev.cmp(&b.rev)));
         }
         Ok(rows)
     }
 
     fn rollback(&mut self, snapshot_id: &str) -> VfsResult<()> {
-        if self.is_memory
-            && self.empty_snapshots.contains_key(snapshot_id)
+        if self.empty_snapshots.contains_key(snapshot_id)
             && !self.has_non_root_nodes()?
             && !self.has_whiteouts()?
         {
@@ -3696,7 +4137,9 @@ impl SqliteVfsCore {
     }
 
     fn delete_snapshot(&mut self, snapshot_id: &str) -> VfsResult<()> {
-        if self.empty_snapshots.remove(snapshot_id).is_some() {
+        if self.empty_snapshots.remove(snapshot_id).is_some()
+            || self.ephemeral_snapshots.remove(snapshot_id).is_some()
+        {
             return Ok(());
         }
         let changes = self
@@ -3759,7 +4202,7 @@ impl SqliteVfsCore {
         }
 
         self.run_tx(|this| {
-            let has_snapshots = {
+            let has_snapshots = !this.ephemeral_snapshots.is_empty() || {
                 let mut stmt = this
                     .conn
                     .prepare_cached("SELECT 1 FROM vfs_snapshots LIMIT 1")?;
@@ -3827,6 +4270,15 @@ impl SqliteVfsCore {
                         }
                     }
                 }
+                for (_, payload) in this.ephemeral_snapshots.values() {
+                    for node in payload.nodes.values() {
+                        if let Some(chunks) = &node.chunks {
+                            for ch in chunks {
+                                ins.execute(params![ch.hash])?;
+                            }
+                        }
+                    }
+                }
             }
 
             let (removed_blobs, freed_bytes): (i64, i64) = {
@@ -3865,22 +4317,6 @@ impl SqliteVfsCore {
     }
 
     // ==================== InodeVfs ====================
-
-    fn may_have_cross_mount_symlinks(&self) -> bool {
-        self.has_symlinks().unwrap_or(true)
-    }
-
-    fn may_have_any_symlinks(&self) -> bool {
-        self.has_symlinks().unwrap_or(true)
-    }
-
-    fn is_symlink_confined_to_prefix(&self, _norm_prefix: &str) -> bool {
-        !self.has_symlinks().unwrap_or(true)
-    }
-
-    fn supports_inode(&self) -> bool {
-        true
-    }
 
     fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> {
         let node = self.resolve_node_only(path, follow_last, 0)?;
@@ -4061,14 +4497,17 @@ impl SqliteVfsCore {
 /// while concurrent `&self` shared reads acquire the inner mutex cleanly.
 pub struct SqliteVfs {
     chunk_size: usize,
+    flags: Arc<SqliteFastFlags>,
     core: Mutex<SqliteVfsCore>,
 }
 
 impl SqliteVfs {
     pub fn new(opts: SqliteVfsOptions) -> VfsResult<Self> {
         let core = SqliteVfsCore::new(opts)?;
+        let flags = Arc::clone(&core.flags);
         Ok(Self {
             chunk_size: core.chunk_size,
+            flags,
             core: Mutex::new(core),
         })
     }
@@ -4094,16 +4533,25 @@ impl SqliteVfs {
 
     #[inline]
     pub(crate) fn sync_external_cache(&self) -> VfsResult<()> {
+        if self.flags.is_memory {
+            return Ok(());
+        }
         self.lock_core().sync_external_cache()
     }
 
     #[inline]
     pub(crate) fn get_whiteout_kind_synced(&self, norm_path: &str) -> VfsResult<Option<WhiteoutKind>> {
+        if self.flags.fast_has_whiteouts() == Some(false) {
+            return Ok(None);
+        }
         self.lock_core().get_whiteout_kind_synced(norm_path)
     }
 
     #[inline]
     pub(crate) fn get_whiteout_kind(&self, norm_path: &str) -> VfsResult<Option<WhiteoutKind>> {
+        if self.flags.fast_has_whiteouts() == Some(false) {
+            return Ok(None);
+        }
         self.lock_core().get_whiteout_kind(norm_path)
     }
 
@@ -4112,26 +4560,44 @@ impl SqliteVfs {
         norm_dir: &str,
         f: impl FnOnce(Option<&HashSet<String>>) -> R,
     ) -> VfsResult<R> {
+        if self.flags.fast_has_whiteouts() == Some(false) {
+            return Ok(f(None));
+        }
         self.lock_core().with_child_whiteout_names(norm_dir, f)
     }
 
     #[inline]
     pub(crate) fn staged_state_synced(&self) -> VfsResult<(bool, bool)> {
+        if let (Some(nr), Some(wh)) = (
+            self.flags.fast_has_non_root_nodes(),
+            self.flags.fast_has_whiteouts(),
+        ) {
+            return Ok((nr, wh));
+        }
         self.lock_core().staged_state_synced()
     }
 
     #[inline]
     pub(crate) fn has_non_root_nodes_synced(&self) -> VfsResult<bool> {
+        if let Some(nr) = self.flags.fast_has_non_root_nodes() {
+            return Ok(nr);
+        }
         self.lock_core().has_non_root_nodes_synced()
     }
 
     /// Returns `true` if any node other than the root directory (`/`) exists in this SQLite VFS.
     pub fn has_non_root_nodes(&self) -> VfsResult<bool> {
+        if let Some(nr) = self.flags.fast_has_non_root_nodes() {
+            return Ok(nr);
+        }
         self.lock_core().has_non_root_nodes()
     }
 
     /// Returns `true` if any symlink node exists in this SQLite VFS.
     pub fn has_symlinks(&self) -> VfsResult<bool> {
+        if let Some(sym) = self.flags.fast_has_symlinks() {
+            return Ok(sym);
+        }
         self.lock_core().has_symlinks()
     }
 
@@ -4286,10 +4752,16 @@ impl SqliteVfs {
 
     #[inline]
     pub(crate) fn has_whiteouts_synced(&self) -> VfsResult<bool> {
+        if let Some(wh) = self.flags.fast_has_whiteouts() {
+            return Ok(wh);
+        }
         self.lock_core().has_whiteouts_synced()
     }
 
     pub fn has_whiteouts(&self) -> VfsResult<bool> {
+        if let Some(wh) = self.flags.fast_has_whiteouts() {
+            return Ok(wh);
+        }
         self.lock_core().has_whiteouts()
     }
 
@@ -4359,6 +4831,31 @@ impl Vfs for SqliteVfs {
     fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
         self.core_mut().copy_file(src, dst)
     }
+    fn copy_file_reflink(&mut self, src: &str, dst: &str) -> VfsResult<u64> {
+        self.core_mut().copy_file_reflink(src, dst)
+    }
+    fn copy_file_range(
+        &mut self,
+        src: &str,
+        src_off: u64,
+        dst: &str,
+        dst_off: u64,
+        len: u64,
+    ) -> VfsResult<u64> {
+        self.core_mut()
+            .copy_file_range(src, src_off, dst, dst_off, len)
+    }
+    fn copy_inode_range(
+        &mut self,
+        src_ino: i64,
+        src_off: u64,
+        dst_ino: i64,
+        dst_off: u64,
+        len: u64,
+    ) -> VfsResult<u64> {
+        self.core_mut()
+            .copy_inode_range(src_ino, src_off, dst_ino, dst_off, len)
+    }
     fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
         self.core_mut().chmod(path, mode)
     }
@@ -4415,16 +4912,19 @@ impl Vfs for SqliteVfs {
         self.core_mut().gc()
     }
     fn may_have_cross_mount_symlinks(&self) -> bool {
-        self.lock_core().may_have_cross_mount_symlinks()
+        self.has_symlinks().unwrap_or(true)
     }
     fn may_have_any_symlinks(&self) -> bool {
-        self.lock_core().may_have_any_symlinks()
+        self.has_symlinks().unwrap_or(true)
     }
-    fn is_symlink_confined_to_prefix(&self, norm_prefix: &str) -> bool {
-        self.lock_core().is_symlink_confined_to_prefix(norm_prefix)
+    fn is_symlink_confined_to_prefix(&self, _norm_prefix: &str) -> bool {
+        !self.has_symlinks().unwrap_or(true)
+    }
+    fn path_has_no_symlinks(&self, _norm_path: &str) -> bool {
+        !self.has_symlinks().unwrap_or(true)
     }
     fn supports_inode(&self) -> bool {
-        self.lock_core().supports_inode()
+        true
     }
     fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> {
         self.core_mut().open_inode(path, follow_last)
@@ -4490,6 +4990,19 @@ impl Vfs for SqliteVfs {
     fn read_file_shared(&self, path: &str) -> VfsResult<Option<Vec<u8>>> {
         Ok(Some(self.lock_core().read_file(path)?))
     }
+    fn probe_path_shared(
+        &self,
+        norm_path: &str,
+        follow_last: bool,
+    ) -> VfsResult<Option<PathResolveOutcome>> {
+        if norm_path != "/" && self.flags.fast_has_non_root_nodes() == Some(false) {
+            return Ok(Some(PathResolveOutcome::Direct { stat: None }));
+        }
+        Ok(Some(self.lock_core().probe_path(norm_path, follow_last)?))
+    }
+    fn get_rev_shared(&self) -> VfsResult<Option<i64>> {
+        Ok(Some(self.lock_core().get_rev()?))
+    }
     fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
         self.core_mut().write_inode_at(ino, offset, data)
     }
@@ -4504,5 +5017,255 @@ impl Vfs for SqliteVfs {
     }
     fn probe_path(&mut self, norm_path: &str, follow_last: bool) -> VfsResult<PathResolveOutcome> {
         self.core_mut().probe_path(norm_path, follow_last)
+    }
+}
+
+#[cfg(test)]
+mod ephemeral_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn ephemeral_snapshot_skips_vfs_snapshots_table_pins_gc_and_rolls_back() {
+        use std::time::Instant;
+
+        let mut vfs = SqliteVfs::new(SqliteVfsOptions::default()).unwrap();
+        run_transaction(&mut vfs, |v| {
+            for i in 0..500 {
+                v.write_file(
+                    &format!("/work/f_{i:03}.txt"),
+                    b"original-content",
+                    WriteFileOptions {
+                        recursive: true,
+                        mode: None,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let t_persisted = Instant::now();
+        let persisted = vfs.snapshot(Some("user-snap")).unwrap();
+        vfs.delete_snapshot(&persisted.id).unwrap();
+        let persisted_ms = t_persisted.elapsed().as_secs_f64() * 1000.0;
+
+        let t_ephemeral = Instant::now();
+        let snap = vfs.snapshot(Some("__nanocell_os_escalation")).unwrap();
+        let ephemeral_ms = t_ephemeral.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[sqlite_vfs 500-file snapshot] persisted_json_tx={persisted_ms:.2}ms ephemeral_inmem={ephemeral_ms:.2}ms"
+        );
+
+        // Verify zero rows were written into the SQLite `vfs_snapshots` table.
+        let persisted_rows: i64 = vfs
+            .lock_core()
+            .conn
+            .query_row("SELECT COUNT(*) FROM vfs_snapshots", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(persisted_rows, 0);
+
+        // Overwrite file and run GC while ephemeral snapshot is alive: original blob must stay pinned.
+        vfs.write_file("/work/f_000.txt", b"mutated", WriteFileOptions::default())
+            .unwrap();
+        let _ = vfs.gc().unwrap();
+
+        // Rollback restores original content cleanly and delete releases ephemeral entry.
+        vfs.rollback(&snap.id).unwrap();
+        assert_eq!(vfs.read_file("/work/f_000.txt").unwrap(), b"original-content");
+        vfs.delete_snapshot(&snap.id).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cas_reflink_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn make_unique_payload(size: usize) -> Vec<u8> {
+        // Distinct 64 KiB chunks so every chunk hashes to a unique CAS blob (no intra-file dedup).
+        let mut buf = vec![0u8; size];
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for chunk in buf.chunks_mut(8) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            let v = x.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
+            let n = chunk.len();
+            chunk.copy_from_slice(&v[..n]);
+        }
+        buf
+    }
+
+    fn blob_stats(vfs: &SqliteVfs) -> (i64, i64) {
+        vfs.lock_core()
+            .conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM vfs_blobs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn sqlite_cas_reflink_16mib_is_zero_copy_zero_extra_storage_and_gc_safe() {
+        let mut vfs = SqliteVfs::new(SqliteVfsOptions::default()).unwrap();
+        let size = 16 * 1024 * 1024;
+        let payload = make_unique_payload(size);
+        vfs.write_file(
+            "/work/src.bin",
+            &payload,
+            WriteFileOptions {
+                recursive: true,
+                mode: Some(0o640),
+            },
+        )
+        .unwrap();
+
+        let (blobs_before, bytes_before) = blob_stats(&vfs);
+        assert_eq!(blobs_before, (size / DEFAULT_CHUNK_SIZE) as i64);
+        assert_eq!(bytes_before, size as i64);
+
+        // Baseline: traditional read_file + write_file copy of 16 MiB.
+        let t_rw = Instant::now();
+        let read_bytes = vfs.read_file("/work/src.bin").unwrap();
+        vfs.write_file("/work/rw_copy.bin", &read_bytes, WriteFileOptions::default())
+            .unwrap();
+        let rw_ms = t_rw.elapsed().as_secs_f64() * 1000.0;
+        vfs.unlink("/work/rw_copy.bin").unwrap();
+
+        // Fast path 1: whole-file O(1) CAS reflink.
+        let t_reflink = Instant::now();
+        let copied = vfs
+            .copy_file_reflink("/work/src.bin", "/work/reflink.bin")
+            .unwrap();
+        let reflink_ms = t_reflink.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(copied, size as u64);
+
+        let (blobs_after, bytes_after) = blob_stats(&vfs);
+        assert_eq!(blobs_after, blobs_before, "0 extra CAS blobs on reflink");
+        assert_eq!(bytes_after, bytes_before, "0 extra blob bytes on reflink");
+
+        // Fast path 2: inode-level whole-file copy_inode_range (9P copy_file_range path).
+        vfs.write_file("/work/range.bin", &[], WriteFileOptions::default())
+            .unwrap();
+        let src_ino = vfs.open_inode("/work/src.bin", true).unwrap();
+        let dst_ino = vfs.open_inode("/work/range.bin", true).unwrap();
+        let t_range = Instant::now();
+        let range_copied = vfs
+            .copy_inode_range(src_ino, 0, dst_ino, 0, size as u64)
+            .unwrap();
+        let range_ms = t_range.elapsed().as_secs_f64() * 1000.0;
+        vfs.close_inode(src_ino);
+        vfs.close_inode(dst_ino);
+        assert_eq!(range_copied, size as u64);
+
+        let (blobs_after_range, bytes_after_range) = blob_stats(&vfs);
+        assert_eq!(blobs_after_range, blobs_before);
+        assert_eq!(bytes_after_range, bytes_before);
+
+        println!(
+            "[sqlite_vfs 16 MiB copy] read+write={rw_ms:.3}ms copy_file_reflink={reflink_ms:.3}ms copy_inode_range={range_ms:.3}ms blob_delta={} bytes_delta={}",
+            blobs_after - blobs_before,
+            bytes_after - bytes_before
+        );
+
+        // Verify metadata (mode preserved on copy_file_reflink) and exact contents.
+        assert_eq!(vfs.stat("/work/reflink.bin").unwrap().mode, 0o640);
+        assert_eq!(vfs.read_file("/work/reflink.bin").unwrap(), payload);
+        assert_eq!(vfs.read_file("/work/range.bin").unwrap(), payload);
+
+        // Delete src + run GC -> shared CAS blobs MUST stay pinned for dst!
+        vfs.unlink("/work/src.bin").unwrap();
+        let gc1 = vfs.gc().unwrap();
+        assert_eq!(gc1.removed_blobs, 0);
+        assert_eq!(gc1.freed_bytes, 0);
+        assert_eq!(vfs.read_file("/work/reflink.bin").unwrap(), payload);
+
+        // CoW isolation: mutate 1 byte of reflink.bin; range.bin stays untouched and only 1 new
+        // 64 KiB blob is added.
+        let flipped = payload[0] ^ 0xff;
+        vfs.write_at("/work/reflink.bin", 0, &[flipped]).unwrap();
+        let (blobs_after_cow, _) = blob_stats(&vfs);
+        assert_eq!(blobs_after_cow, blobs_before + 1);
+        assert_eq!(vfs.read_at("/work/reflink.bin", 0, 1).unwrap(), vec![flipped]);
+        assert_eq!(vfs.read_at("/work/range.bin", 0, 1).unwrap(), vec![payload[0]]);
+
+        // Snapshot pins blobs even after all live files are deleted.
+        let snap = vfs.snapshot(Some("pin")).unwrap();
+        vfs.unlink("/work/reflink.bin").unwrap();
+        vfs.unlink("/work/range.bin").unwrap();
+        let gc2 = vfs.gc().unwrap();
+        assert_eq!(gc2.removed_blobs, 0);
+
+        // Deleting snapshot + GC frees 100% of CAS blobs.
+        vfs.delete_snapshot(&snap.id).unwrap();
+        let gc3 = vfs.gc().unwrap();
+        assert_eq!(gc3.removed_blobs as i64, blobs_after_cow);
+        let (blobs_final, bytes_final) = blob_stats(&vfs);
+        assert_eq!(blobs_final, 0);
+        assert_eq!(bytes_final, 0);
+    }
+
+    #[test]
+    fn sqlite_cas_copy_file_range_aligned_unaligned_sparse_and_quotas() {
+        let mut vfs = SqliteVfs::new(SqliteVfsOptions::default()).unwrap();
+        let cs = DEFAULT_CHUNK_SIZE;
+        let payload = make_unique_payload(cs * 3 + 1234);
+        vfs.write_file("/a.bin", &payload, WriteFileOptions::default())
+            .unwrap();
+        vfs.write_file("/b.bin", &[], WriteFileOptions::default())
+            .unwrap();
+
+        let (blobs0, _) = blob_stats(&vfs);
+        // Chunk-aligned copy of chunks 1..3 + EOF tail into offset 64 KiB (sparse hole at chunk 0).
+        let n = vfs
+            .copy_file_range("/a.bin", cs as u64, "/b.bin", cs as u64, (cs * 2 + 1234) as u64)
+            .unwrap();
+        assert_eq!(n, (cs * 2 + 1234) as u64);
+        assert_eq!(blob_stats(&vfs).0, blobs0, "aligned range + EOF tail uses 0 new blobs");
+        let b_data = vfs.read_file("/b.bin").unwrap();
+        assert_eq!(b_data.len(), cs * 3 + 1234);
+        assert!(b_data[..cs].iter().all(|&b| b == 0));
+        assert_eq!(&b_data[cs..], &payload[cs..]);
+
+        // Unaligned partial range overwrite in the middle of b.bin.
+        let unaligned_n = vfs
+            .copy_file_range("/a.bin", 777, "/b.bin", 555, 70_000)
+            .unwrap();
+        assert_eq!(unaligned_n, 70_000);
+        assert_eq!(
+            vfs.read_at("/b.bin", 555, 70_000).unwrap(),
+            payload[777..777 + 70_000]
+        );
+
+        // Overlapping same-file range returns EINVAL; non-overlapping same-file succeeds.
+        let overlap_err = vfs
+            .copy_file_range("/a.bin", 0, "/a.bin", 100, 1000)
+            .unwrap_err();
+        assert!(overlap_err.is_code(VfsErrorCode::Einval));
+        let self_n = vfs
+            .copy_file_range("/a.bin", 0, "/a.bin", (cs * 4) as u64, cs as u64)
+            .unwrap();
+        assert_eq!(self_n, cs as u64);
+        assert_eq!(
+            vfs.read_at("/a.bin", (cs * 4) as u64, cs).unwrap(),
+            payload[..cs]
+        );
+
+        // Quota enforcement on copy_file_reflink (max_total_size & max_nodes).
+        let mut qvfs = SqliteVfs::new(SqliteVfsOptions {
+            quota: VfsQuota {
+                max_file_size: Some(128 * 1024),
+                max_total_size: Some(150 * 1024),
+                max_nodes: Some(3),
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        qvfs.write_file("/big", &vec![1u8; 100 * 1024], WriteFileOptions::default())
+            .unwrap();
+        let err = qvfs.copy_file_reflink("/big", "/big2").unwrap_err();
+        assert!(err.is_code(VfsErrorCode::Enospc));
     }
 }

@@ -296,6 +296,201 @@ pub trait Vfs: Send + Sync {
     fn rm(&mut self, path: &str, opts: RmOptions) -> VfsResult<()>;
     fn rename(&mut self, old_path: &str, new_path: &str) -> VfsResult<()>;
     fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()>;
+    /// Zero-copy server-side file clone (reflink / CAS metadata clone when supported by the
+    /// backend), creating or replacing `dst` with `src`'s content and mode and returning the
+    /// number of logical bytes cloned.
+    ///
+    /// Default fallback uses `stat(src)` + `copy_file(src, dst)` so external `Vfs`
+    /// implementations continue compiling and working with zero changes.
+    fn copy_file_reflink(&mut self, src: &str, dst: &str) -> VfsResult<u64> {
+        let st = self.stat(src)?;
+        if st.file_type == FileType::Dir {
+            return Err(
+                VfsError::new(VfsErrorCode::Eisdir, "cannot copyFile a directory")
+                    .with_path(src)
+                    .with_syscall("copyFileReflink"),
+            );
+        }
+        self.copy_file(src, dst)?;
+        Ok(st.size)
+    }
+    /// Server-side byte-range copy between two existing regular files (matching POSIX/Linux
+    /// `copy_file_range(2)` semantics), returning the number of bytes copied (`0` at/past EOF).
+    ///
+    /// Backends with content-addressed or chunked CoW storage (`SqliteVfs`, `MemoryVfs`)
+    /// clone whole files and chunk-aligned ranges in O(1) metadata / `Arc` operations without
+    /// copying payload bytes. Default fallback streams 64 KiB chunks via `read_at_into`/`write_at`.
+    fn copy_file_range(
+        &mut self,
+        src: &str,
+        src_off: u64,
+        dst: &str,
+        dst_off: u64,
+        len: u64,
+    ) -> VfsResult<u64> {
+        let src_st = self.stat(src)?;
+        if src_st.file_type == FileType::Dir {
+            return Err(
+                VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                    .with_path(src)
+                    .with_syscall("copyFileRange"),
+            );
+        }
+        let dst_st = self.stat(dst)?;
+        if dst_st.file_type == FileType::Dir {
+            return Err(
+                VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                    .with_path(dst)
+                    .with_syscall("copyFileRange"),
+            );
+        }
+        if len == 0 || src_off >= src_st.size {
+            let _ = self.write_at(dst, dst_off, &[])?;
+            return Ok(0);
+        }
+        let to_copy = len.min(src_st.size - src_off);
+        let dst_end = dst_off.checked_add(to_copy).ok_or_else(|| {
+            VfsError::new(
+                VfsErrorCode::Efbig,
+                "copy_file_range offset + length overflow",
+            )
+            .with_path(dst)
+            .with_syscall("copyFileRange")
+        })?;
+        if dst_end > i64::MAX as u64 {
+            return Err(VfsError::new(
+                VfsErrorCode::Efbig,
+                "copy_file_range offset + length exceeds safe integer range",
+            )
+            .with_path(dst)
+            .with_syscall("copyFileRange"));
+        }
+        if src_st.ino == dst_st.ino && src_st.ino > 0 {
+            let src_end = src_off + to_copy;
+            if src_end > dst_off && src_off < dst_end {
+                return Err(VfsError::new(
+                    VfsErrorCode::Einval,
+                    "overlapping copy_file_range on same file",
+                )
+                .with_path(dst)
+                .with_syscall("copyFileRange"));
+            }
+        }
+        let mut buf = vec![0u8; (to_copy as usize).min(64 * 1024)];
+        let mut copied = 0u64;
+        while copied < to_copy {
+            let step = ((to_copy - copied) as usize).min(buf.len());
+            let n = self.read_at_into(src, src_off + copied, &mut buf[..step])?;
+            if n == 0 {
+                break;
+            }
+            let mut written = 0usize;
+            while written < n {
+                let w = self.write_at(
+                    dst,
+                    dst_off + copied + written as u64,
+                    &buf[written..n],
+                )?;
+                if w == 0 {
+                    break;
+                }
+                written += w;
+            }
+            copied += written as u64;
+            if written < n {
+                break;
+            }
+        }
+        Ok(copied)
+    }
+    /// Inode-level server-side byte-range copy between two open regular-file inode handles
+    /// (preserving open-unlink semantics and enabling O(1) CAS/CoW chunk cloning without path
+    /// re-resolution).
+    fn copy_inode_range(
+        &mut self,
+        src_ino: i64,
+        src_off: u64,
+        dst_ino: i64,
+        dst_off: u64,
+        len: u64,
+    ) -> VfsResult<u64> {
+        if !self.supports_inode() {
+            return Err(VfsError::new(
+                VfsErrorCode::Einval,
+                "VFS does not support inode handles",
+            )
+            .with_syscall("copyInodeRange"));
+        }
+        let src_st = self.stat_inode(src_ino)?;
+        if src_st.file_type == FileType::Dir {
+            return Err(
+                VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                    .with_syscall("copyInodeRange"),
+            );
+        }
+        let dst_st = self.stat_inode(dst_ino)?;
+        if dst_st.file_type == FileType::Dir {
+            return Err(
+                VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                    .with_syscall("copyInodeRange"),
+            );
+        }
+        if len == 0 || src_off >= src_st.size {
+            let _ = self.write_inode_at(dst_ino, dst_off, &[])?;
+            return Ok(0);
+        }
+        let to_copy = len.min(src_st.size - src_off);
+        let dst_end = dst_off.checked_add(to_copy).ok_or_else(|| {
+            VfsError::new(
+                VfsErrorCode::Efbig,
+                "copy_inode_range offset + length overflow",
+            )
+            .with_syscall("copyInodeRange")
+        })?;
+        if dst_end > i64::MAX as u64 {
+            return Err(VfsError::new(
+                VfsErrorCode::Efbig,
+                "copy_inode_range offset + length exceeds safe integer range",
+            )
+            .with_syscall("copyInodeRange"));
+        }
+        if src_ino == dst_ino || (src_st.ino == dst_st.ino && src_st.ino > 0) {
+            let src_end = src_off + to_copy;
+            if src_end > dst_off && src_off < dst_end {
+                return Err(VfsError::new(
+                    VfsErrorCode::Einval,
+                    "overlapping copy_inode_range on same file",
+                )
+                .with_syscall("copyInodeRange"));
+            }
+        }
+        let mut buf = vec![0u8; (to_copy as usize).min(64 * 1024)];
+        let mut copied = 0u64;
+        while copied < to_copy {
+            let step = ((to_copy - copied) as usize).min(buf.len());
+            let n = self.read_inode_at_into(src_ino, src_off + copied, &mut buf[..step])?;
+            if n == 0 {
+                break;
+            }
+            let mut written = 0usize;
+            while written < n {
+                let w = self.write_inode_at(
+                    dst_ino,
+                    dst_off + copied + written as u64,
+                    &buf[written..n],
+                )?;
+                if w == 0 {
+                    break;
+                }
+                written += w;
+            }
+            copied += written as u64;
+            if written < n {
+                break;
+            }
+        }
+        Ok(copied)
+    }
     fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()>;
     fn utimes(&mut self, path: &str, atime_ms: i64, mtime_ms: i64) -> VfsResult<()>;
 
@@ -351,6 +546,15 @@ pub trait Vfs: Send + Sync {
     /// Allows `PolicyVfs` to skip redundant `probe_path` walks on uniform policy subtrees.
     #[inline]
     fn is_symlink_confined_to_prefix(&self, _norm_prefix: &str) -> bool {
+        false
+    }
+
+    /// Returns `true` when this VFS guarantees that zero symlinks exist along `norm_path`
+    /// (across all mounts traversed by `norm_path` and their ancestor spans).
+    /// Allows `PolicyVfs` to skip redundant `probe_path` / `probe_path_shared` walks when
+    /// no non-root ancestor of `norm_path` has effective access `Deny`.
+    #[inline]
+    fn path_has_no_symlinks(&self, _norm_path: &str) -> bool {
         false
     }
 
@@ -458,6 +662,42 @@ pub trait Vfs: Send + Sync {
     }
     /// Concurrent read-only `read_file` callable under a shared `&self` (`RwLock` read lock).
     fn read_file_shared(&self, _path: &str) -> VfsResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    /// Single-pass `&self` counterpart to [`Vfs::probe_path`], enabling `PolicyVfs` and
+    /// `MountVfs` to resolve deep paths under `RwLock::read()` in $O(D)$ instead of $O(D^2)$.
+    /// Returns `Ok(None)` if the backend requires an exclusive `&mut self` fallback.
+    fn probe_path_shared(
+        &self,
+        _norm_path: &str,
+        _follow_last: bool,
+    ) -> VfsResult<Option<PathResolveOutcome>> {
+        Ok(None)
+    }
+    /// Concurrent `read_at_into` on an already-normalized path just verified symlink-free
+    /// (`PathResolveOutcome::Direct`) by [`Vfs::probe_path_shared`], allowing host-backed
+    /// layers (`HostRoVfs`, clean `OverlayVfs`) to skip a redundant second ancestor `lstat` walk
+    /// while still enforcing leaf `O_NOFOLLOW` safety.
+    fn read_at_into_probed_shared(
+        &self,
+        norm_path: &str,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        self.read_at_into_shared(norm_path, offset, dst)
+    }
+    /// Concurrent `read_file` on an already-normalized path just verified symlink-free by
+    /// [`Vfs::probe_path_shared`].
+    fn read_file_probed_shared(&self, norm_path: &str) -> VfsResult<Option<Vec<u8>>> {
+        self.read_file_shared(norm_path)
+    }
+    /// Concurrent `readdir` on an already-normalized directory path just verified symlink-free
+    /// by [`Vfs::probe_path_shared`].
+    fn readdir_probed_shared(&self, norm_path: &str) -> VfsResult<Option<Vec<VfsDirent>>> {
+        self.readdir_shared(norm_path)
+    }
+    /// Concurrent read-only revision query callable under a shared `&self` (`RwLock` read lock).
+    fn get_rev_shared(&self) -> VfsResult<Option<i64>> {
         Ok(None)
     }
     fn write_inode_at(&mut self, _ino: i64, _offset: u64, _data: &[u8]) -> VfsResult<usize> {
@@ -761,6 +1001,29 @@ macro_rules! delegate_vfs_methods {
         fn copy_file(&mut $self_ident, src: &str, dst: &str) -> VfsResult<()> {
             ($target).copy_file(src, dst)
         }
+        fn copy_file_reflink(&mut $self_ident, src: &str, dst: &str) -> VfsResult<u64> {
+            ($target).copy_file_reflink(src, dst)
+        }
+        fn copy_file_range(
+            &mut $self_ident,
+            src: &str,
+            src_off: u64,
+            dst: &str,
+            dst_off: u64,
+            len: u64,
+        ) -> VfsResult<u64> {
+            ($target).copy_file_range(src, src_off, dst, dst_off, len)
+        }
+        fn copy_inode_range(
+            &mut $self_ident,
+            src_ino: i64,
+            src_off: u64,
+            dst_ino: i64,
+            dst_off: u64,
+            len: u64,
+        ) -> VfsResult<u64> {
+            ($target).copy_inode_range(src_ino, src_off, dst_ino, dst_off, len)
+        }
         fn chmod(&mut $self_ident, path: &str, mode: u32) -> VfsResult<()> {
             ($target).chmod(path, mode)
         }
@@ -840,6 +1103,9 @@ impl Vfs for Box<dyn Vfs> {
     fn is_symlink_confined_to_prefix(&self, norm_prefix: &str) -> bool {
         (**self).is_symlink_confined_to_prefix(norm_prefix)
     }
+    fn path_has_no_symlinks(&self, norm_path: &str) -> bool {
+        (**self).path_has_no_symlinks(norm_path)
+    }
     fn exists(&mut self, path: &str) -> bool {
         (**self).exists(path)
     }
@@ -882,6 +1148,30 @@ impl Vfs for Box<dyn Vfs> {
     }
     fn read_file_shared(&self, path: &str) -> VfsResult<Option<Vec<u8>>> {
         (**self).read_file_shared(path)
+    }
+    fn probe_path_shared(
+        &self,
+        norm_path: &str,
+        follow_last: bool,
+    ) -> VfsResult<Option<PathResolveOutcome>> {
+        (**self).probe_path_shared(norm_path, follow_last)
+    }
+    fn read_at_into_probed_shared(
+        &self,
+        norm_path: &str,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        (**self).read_at_into_probed_shared(norm_path, offset, dst)
+    }
+    fn read_file_probed_shared(&self, norm_path: &str) -> VfsResult<Option<Vec<u8>>> {
+        (**self).read_file_probed_shared(norm_path)
+    }
+    fn readdir_probed_shared(&self, norm_path: &str) -> VfsResult<Option<Vec<VfsDirent>>> {
+        (**self).readdir_probed_shared(norm_path)
+    }
+    fn get_rev_shared(&self) -> VfsResult<Option<i64>> {
+        (**self).get_rev_shared()
     }
     fn close_inode(&mut self, ino: i64) {
         (**self).close_inode(ino)
@@ -936,6 +1226,12 @@ impl<V: Vfs> Vfs for SharedVfsHandle<V> {
             .map(|g| g.is_symlink_confined_to_prefix(norm_prefix))
             .unwrap_or(false)
     }
+    fn path_has_no_symlinks(&self, norm_path: &str) -> bool {
+        self.0
+            .lock()
+            .map(|g| g.path_has_no_symlinks(norm_path))
+            .unwrap_or(false)
+    }
     fn exists(&mut self, path: &str) -> bool {
         self.0.lock().map(|mut g| g.exists(path)).unwrap_or(false)
     }
@@ -979,6 +1275,31 @@ impl<V: Vfs> Vfs for SharedVfsHandle<V> {
     }
     fn read_file_shared(&self, path: &str) -> VfsResult<Option<Vec<u8>>> {
         self.lock_inner()?.read_file_shared(path)
+    }
+    fn probe_path_shared(
+        &self,
+        norm_path: &str,
+        follow_last: bool,
+    ) -> VfsResult<Option<PathResolveOutcome>> {
+        self.lock_inner()?.probe_path_shared(norm_path, follow_last)
+    }
+    fn read_at_into_probed_shared(
+        &self,
+        norm_path: &str,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        self.lock_inner()?
+            .read_at_into_probed_shared(norm_path, offset, dst)
+    }
+    fn read_file_probed_shared(&self, norm_path: &str) -> VfsResult<Option<Vec<u8>>> {
+        self.lock_inner()?.read_file_probed_shared(norm_path)
+    }
+    fn readdir_probed_shared(&self, norm_path: &str) -> VfsResult<Option<Vec<VfsDirent>>> {
+        self.lock_inner()?.readdir_probed_shared(norm_path)
+    }
+    fn get_rev_shared(&self) -> VfsResult<Option<i64>> {
+        self.lock_inner()?.get_rev_shared()
     }
     fn close_inode(&mut self, ino: i64) {
         if let Ok(mut g) = self.0.lock() {
@@ -1079,6 +1400,12 @@ impl<V: Vfs> Vfs for SharedRwVfsHandle<V> {
             .map(|g| g.is_symlink_confined_to_prefix(norm_prefix))
             .unwrap_or(false)
     }
+    fn path_has_no_symlinks(&self, norm_path: &str) -> bool {
+        self.0
+            .read()
+            .map(|g| g.path_has_no_symlinks(norm_path))
+            .unwrap_or(false)
+    }
     fn exists(&mut self, path: &str) -> bool {
         self.0.write().map(|mut g| g.exists(path)).unwrap_or(false)
     }
@@ -1122,6 +1449,31 @@ impl<V: Vfs> Vfs for SharedRwVfsHandle<V> {
     }
     fn read_file_shared(&self, path: &str) -> VfsResult<Option<Vec<u8>>> {
         self.read_inner()?.read_file_shared(path)
+    }
+    fn probe_path_shared(
+        &self,
+        norm_path: &str,
+        follow_last: bool,
+    ) -> VfsResult<Option<PathResolveOutcome>> {
+        self.read_inner()?.probe_path_shared(norm_path, follow_last)
+    }
+    fn read_at_into_probed_shared(
+        &self,
+        norm_path: &str,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        self.read_inner()?
+            .read_at_into_probed_shared(norm_path, offset, dst)
+    }
+    fn read_file_probed_shared(&self, norm_path: &str) -> VfsResult<Option<Vec<u8>>> {
+        self.read_inner()?.read_file_probed_shared(norm_path)
+    }
+    fn readdir_probed_shared(&self, norm_path: &str) -> VfsResult<Option<Vec<VfsDirent>>> {
+        self.read_inner()?.readdir_probed_shared(norm_path)
+    }
+    fn get_rev_shared(&self) -> VfsResult<Option<i64>> {
+        self.read_inner()?.get_rev_shared()
     }
     fn close_inode(&mut self, ino: i64) {
         if let Ok(mut g) = self.0.write() {

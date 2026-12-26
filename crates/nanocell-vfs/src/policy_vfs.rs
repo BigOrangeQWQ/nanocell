@@ -66,6 +66,13 @@ enum AccessMode {
     Write,
 }
 
+#[derive(Clone, Copy)]
+struct PolicyLookup<'a> {
+    access: FsAccessLevel,
+    has_non_root_deny_ancestor: bool,
+    uniform_subtree_prefix: Option<&'a str>,
+}
+
 enum ProbedStat {
     /// `inner.probe_path` was not invoked (uniform/unrestricted policy or `"/"`).
     Unprobed,
@@ -199,39 +206,70 @@ impl CompiledFsPolicy {
         Some(node)
     }
 
-    /// Returns `Some((rule_prefix, access))` when `norm_path` falls under an explicit non-`Deny`
-    /// policy rule at `rule_prefix` that has ZERO descendant rules beneath it and no explicit
-    /// `Deny` ancestor rule above it. Combined with `inner.is_symlink_confined_to_prefix(rule_prefix)`,
-    /// no symlink inside `rule_prefix` can change the effective access level or hit a `Deny` hop.
+    /// Single-pass top-down trie lookup computing:
+    /// - `access`: effective longest-prefix access level for `norm_path`
+    /// - `has_non_root_deny_ancestor`: whether any strict non-root ancestor has effective access `Deny`
+    /// - `uniform_subtree_prefix`: explicit non-`Deny` rule prefix with zero descendant rules
+    ///   and no explicit `Deny` rule ancestor (when applicable).
     #[inline]
-    fn uniform_subtree_rule<'a>(&self, norm_path: &'a str) -> Option<(&'a str, FsAccessLevel)> {
+    fn evaluate_path<'a>(&self, norm_path: &'a str) -> PolicyLookup<'a> {
+        let mut cur_access = self.trie.access.unwrap_or(self.default_access);
         if norm_path == "/" || self.rules.is_empty() {
-            return None;
+            return PolicyLookup {
+                access: cur_access,
+                has_non_root_deny_ancestor: false,
+                uniform_subtree_prefix: None,
+            };
         }
         let mut node = &self.trie;
-        let mut best: Option<(usize, FsAccessLevel, &PolicyTrieNode)> = None;
+        let mut best_rule: Option<(usize, &PolicyTrieNode)> = None;
+        let mut has_explicit_deny_rule = false;
+        let mut has_non_root_deny_ancestor = false;
         let mut pos = 0usize;
-        for seg in norm_path[1..].split('/') {
+        let mut rest = &norm_path[1..];
+        while !rest.is_empty() {
+            let (seg, remaining) = crate::path::next_segment(rest);
+            let is_last = remaining.is_empty();
             let next_pos = pos + 1 + seg.len();
             match node.children.get(seg) {
                 Some(child) => {
                     node = child;
                     if let Some(acc) = child.access {
+                        cur_access = acc;
                         if acc == FsAccessLevel::Deny {
-                            return None;
+                            has_explicit_deny_rule = true;
+                        } else {
+                            best_rule = Some((next_pos, child));
                         }
-                        best = Some((next_pos, acc, child));
+                    }
+                    if !is_last && cur_access == FsAccessLevel::Deny {
+                        has_non_root_deny_ancestor = true;
                     }
                     pos = next_pos;
                 }
-                None => break,
+                None => {
+                    if !is_last && cur_access == FsAccessLevel::Deny {
+                        has_non_root_deny_ancestor = true;
+                    }
+                    break;
+                }
             }
+            rest = remaining;
         }
-        let (rule_end, acc, rule_node) = best?;
-        if rule_node.children.is_empty() {
-            Some((&norm_path[..rule_end], acc))
+        let uniform_subtree_prefix = if !has_explicit_deny_rule {
+            best_rule.and_then(|(rule_end, rule_node)| {
+                rule_node
+                    .children
+                    .is_empty()
+                    .then_some(&norm_path[..rule_end])
+            })
         } else {
             None
+        };
+        PolicyLookup {
+            access: cur_access,
+            has_non_root_deny_ancestor,
+            uniform_subtree_prefix,
         }
     }
 
@@ -660,13 +698,16 @@ impl<V: Vfs> PolicyVfs<V> {
             return Ok((policy, Cow::Borrowed(path), ProbedStat::Unprobed));
         }
         let lexical = normalize_path_cow(path)?;
-        if let Some((rule_prefix, level)) = policy.uniform_subtree_rule(&lexical)
+        let lookup = policy.evaluate_path(&lexical);
+        self.check_access_level(lookup.access, &lexical, op, mode)?;
+        if let Some(rule_prefix) = lookup.uniform_subtree_prefix
             && self.inner.is_symlink_confined_to_prefix(rule_prefix)
         {
-            self.check_access_level(level, &lexical, op, mode)?;
             return Ok((policy, lexical, ProbedStat::Unprobed));
         }
-        self.check_path_access(&policy, &lexical, op, mode)?;
+        if !lookup.has_non_root_deny_ancestor && self.inner.path_has_no_symlinks(&lexical) {
+            return Ok((policy, lexical, ProbedStat::Unprobed));
+        }
         let (effective, probed, followed_symlink) =
             self.resolve_effective_path_with_stat(&policy, lexical, follow_last, op)?;
         if followed_symlink
@@ -678,8 +719,8 @@ impl<V: Vfs> PolicyVfs<V> {
         Ok((policy, effective, probed))
     }
 
-    /// Fast variant of `assert_access_with_stat` that skips `Arc::clone` for static uniform
-    /// policies when the caller does not need the `CompiledFsPolicy` snapshot afterwards.
+    /// Fast variant of `assert_access_with_stat` that skips `Arc::clone` for static policies
+    /// when the caller does not need the `CompiledFsPolicy` snapshot afterwards.
     fn assert_access_stat_only<'a>(
         &mut self,
         path: &'a str,
@@ -697,12 +738,26 @@ impl<V: Vfs> PolicyVfs<V> {
                 return Ok((Cow::Borrowed(path), ProbedStat::Unprobed));
             }
             let lexical = normalize_path_cow(path)?;
-            if let Some((rule_prefix, level)) = p.uniform_subtree_rule(&lexical)
+            let lookup = p.evaluate_path(&lexical);
+            self.check_access_level(lookup.access, &lexical, op, mode)?;
+            if let Some(rule_prefix) = lookup.uniform_subtree_prefix
                 && self.inner.is_symlink_confined_to_prefix(rule_prefix)
             {
-                self.check_access_level(level, &lexical, op, mode)?;
                 return Ok((lexical, ProbedStat::Unprobed));
             }
+            if !lookup.has_non_root_deny_ancestor && self.inner.path_has_no_symlinks(&lexical) {
+                return Ok((lexical, ProbedStat::Unprobed));
+            }
+            let p_arc = Arc::clone(p);
+            let (effective, probed, followed_symlink) =
+                self.resolve_effective_path_with_stat(&p_arc, lexical, follow_last, op)?;
+            if followed_symlink
+                && let Err(e) = self.check_path_access(&p_arc, &effective, op, mode)
+            {
+                self.inner.reset_probe_hint();
+                return Err(e);
+            }
+            return Ok((effective, probed));
         }
         let (_, eff, probed) = self.assert_access_with_stat(path, op, mode, follow_last)?;
         Ok((eff, probed))
@@ -730,9 +785,9 @@ impl<V: Vfs> PolicyVfs<V> {
         Ok((policy, eff))
     }
 
-    /// `&self` counterpart to `resolve_effective_path_with_stat`, enforcing identical
-    /// intermediate `Deny`-hop rejection and `ENOTDIR` oracle blocking using `lstat_shared` +
-    /// `readlink_shared`. Returns `Ok(None)` if the inner VFS requires `&mut self` fallback.
+    /// Single-pass $O(D)$ `&self` counterpart to `resolve_effective_path_with_stat`, enforcing
+    /// identical intermediate `Deny`-hop rejection and `ENOTDIR` oracle blocking via
+    /// `self.inner.probe_path_shared`. Returns `Ok(None)` if the inner VFS requires `&mut self`.
     fn resolve_effective_path_shared<'a>(
         &self,
         policy: &CompiledFsPolicy,
@@ -754,100 +809,55 @@ impl<V: Vfs> PolicyVfs<V> {
             if cur == "/" {
                 return Ok(Some((cur, ProbedStat::Unprobed, depth > 0)));
             }
-            let mut acc = String::with_capacity(cur.len());
-            let mut rest = &cur[1..];
-            let mut symlink_next: Option<String> = None;
-            let mut leaf_stat: Option<VfsStat> = None;
-            let mut missing = false;
-            while !rest.is_empty() {
-                let (part, remaining) = crate::path::next_segment(rest);
-                let is_last = remaining.is_empty();
-                acc.push('/');
-                acc.push_str(part);
-                match self.inner.lstat_shared(&acc) {
-                    Ok(None) => return Ok(None),
-                    Ok(Some(lst)) => {
-                        if lst.file_type == FileType::Symlink && (!is_last || follow_last) {
-                            if policy.resolve_access_infallible(&acc) == FsAccessLevel::Deny {
-                                return Err(self.deny_err(
-                                    &acc,
-                                    op,
-                                    VfsErrorCode::Eacces,
-                                    "deny rule",
-                                    "access denied by capability policy",
-                                ));
-                            }
-                            let Some(target) = self.inner.readlink_shared(&acc)? else {
-                                return Ok(None);
-                            };
-                            // Host-confined backends (`HostRoVfs` / clean `OverlayVfs`) return
-                            // raw host paths for absolute lower symlinks (`mount_local = true`);
-                            // defer that rare case to `&mut self` `probe_path`.
-                            if target.starts_with('/') && !self.inner.may_have_cross_mount_symlinks()
-                            {
-                                return Ok(None);
-                            }
-                            symlink_next = Some(resolve_symlink_with_remaining(
-                                &acc, &target, remaining,
-                            )?);
-                            break;
-                        }
-                        if lst.file_type != FileType::Dir && !is_last {
-                            if policy.resolve_access_infallible(&acc) == FsAccessLevel::Deny
-                                || policy.resolve_access_infallible(&cur) == FsAccessLevel::Deny
-                            {
-                                return Err(self.deny_err(
-                                    &acc,
-                                    op,
-                                    VfsErrorCode::Eacces,
-                                    "deny rule",
-                                    "access denied by capability policy",
-                                ));
-                            }
-                            return Err(
-                                VfsError::new(VfsErrorCode::Enotdir, "not a directory")
-                                    .with_path(&acc),
-                            );
-                        }
-                        if is_last {
-                            leaf_stat = Some(lst);
-                        }
-                    }
-                    Err(e) if e.is_code(VfsErrorCode::Enoent) => {
-                        missing = true;
-                        break;
-                    }
-                    Err(e) if e.is_code(VfsErrorCode::Enotdir) => {
-                        let parent = split_normalized_parent(&acc).0;
-                        if policy.resolve_access_infallible(parent) == FsAccessLevel::Deny
-                            || policy.resolve_access_infallible(&cur) == FsAccessLevel::Deny
-                        {
-                            return Err(self.deny_err(
-                                parent,
-                                op,
-                                VfsErrorCode::Eacces,
-                                "deny rule",
-                                "access denied by capability policy",
-                            ));
-                        }
-                        return Err(e);
-                    }
-                    Err(e) => return Err(e),
-                }
-                rest = remaining;
-            }
-            if let Some(next_path) = symlink_next {
-                cur = Cow::Owned(next_path);
-                continue;
-            }
-            let probed = if missing {
-                ProbedStat::Missing
-            } else if let Some(st) = leaf_stat {
-                ProbedStat::Found(st)
-            } else {
-                ProbedStat::Unprobed
+            let Some(outcome) = self.inner.probe_path_shared(&cur, follow_last)? else {
+                return Ok(None);
             };
-            return Ok(Some((cur, probed, depth > 0)));
+            match outcome {
+                PathResolveOutcome::Direct { stat } => {
+                    let probed = match stat {
+                        Some(st) => ProbedStat::Found(st),
+                        None => ProbedStat::Missing,
+                    };
+                    return Ok(Some((cur, probed, depth > 0)));
+                }
+                PathResolveOutcome::Symlink {
+                    link_path,
+                    target,
+                    remaining,
+                    ..
+                } => {
+                    if policy.resolve_access_infallible(&link_path) == FsAccessLevel::Deny {
+                        return Err(self.deny_err(
+                            &link_path,
+                            op,
+                            VfsErrorCode::Eacces,
+                            "deny rule",
+                            "access denied by capability policy",
+                        ));
+                    }
+                    cur = Cow::Owned(resolve_symlink_with_remaining(
+                        &link_path,
+                        &target,
+                        &remaining,
+                    )?);
+                }
+                PathResolveOutcome::NotDir { at_path } => {
+                    if policy.resolve_access_infallible(&at_path) == FsAccessLevel::Deny
+                        || policy.resolve_access_infallible(&cur) == FsAccessLevel::Deny
+                    {
+                        return Err(self.deny_err(
+                            &at_path,
+                            op,
+                            VfsErrorCode::Eacces,
+                            "deny rule",
+                            "access denied by capability policy",
+                        ));
+                    }
+                    return Err(
+                        VfsError::new(VfsErrorCode::Enotdir, "not a directory").with_path(&at_path),
+                    );
+                }
+            }
         }
         Err(
             VfsError::new(VfsErrorCode::Eloop, "too many levels of symbolic links")
@@ -871,13 +881,16 @@ impl<V: Vfs> PolicyVfs<V> {
             return Ok(Some((policy, Cow::Borrowed(path), ProbedStat::Unprobed)));
         }
         let lexical = normalize_path_cow(path)?;
-        if let Some((rule_prefix, level)) = policy.uniform_subtree_rule(&lexical)
+        let lookup = policy.evaluate_path(&lexical);
+        self.check_access_level(lookup.access, &lexical, op, mode)?;
+        if let Some(rule_prefix) = lookup.uniform_subtree_prefix
             && self.inner.is_symlink_confined_to_prefix(rule_prefix)
         {
-            self.check_access_level(level, &lexical, op, mode)?;
             return Ok(Some((policy, lexical, ProbedStat::Unprobed)));
         }
-        self.check_path_access(&policy, &lexical, op, mode)?;
+        if !lookup.has_non_root_deny_ancestor && self.inner.path_has_no_symlinks(&lexical) {
+            return Ok(Some((policy, lexical, ProbedStat::Unprobed)));
+        }
         let Some((effective, probed, followed_symlink)) =
             self.resolve_effective_path_shared(&policy, lexical, follow_last, op)?
         else {
@@ -905,12 +918,25 @@ impl<V: Vfs> PolicyVfs<V> {
                 return Ok(Some((Cow::Borrowed(path), ProbedStat::Unprobed)));
             }
             let lexical = normalize_path_cow(path)?;
-            if let Some((rule_prefix, level)) = p.uniform_subtree_rule(&lexical)
+            let lookup = p.evaluate_path(&lexical);
+            self.check_access_level(lookup.access, &lexical, op, mode)?;
+            if let Some(rule_prefix) = lookup.uniform_subtree_prefix
                 && self.inner.is_symlink_confined_to_prefix(rule_prefix)
             {
-                self.check_access_level(level, &lexical, op, mode)?;
                 return Ok(Some((lexical, ProbedStat::Unprobed)));
             }
+            if !lookup.has_non_root_deny_ancestor && self.inner.path_has_no_symlinks(&lexical) {
+                return Ok(Some((lexical, ProbedStat::Unprobed)));
+            }
+            let Some((effective, probed, followed_symlink)) =
+                self.resolve_effective_path_shared(p, lexical, follow_last, op)?
+            else {
+                return Ok(None);
+            };
+            if followed_symlink {
+                self.check_path_access(p, &effective, op, mode)?;
+            }
+            return Ok(Some((effective, probed)));
         }
         let Some((_, eff, probed)) =
             self.assert_access_shared_with_stat(path, op, mode, follow_last)?
@@ -1200,8 +1226,17 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
         let Ok(lexical) = normalize_path_cow(path) else {
             return false;
         };
-        if policy.resolve_access_infallible(&lexical) == FsAccessLevel::Deny {
+        let lookup = policy.evaluate_path(&lexical);
+        if lookup.access == FsAccessLevel::Deny {
             return false;
+        }
+        if let Some(rule_prefix) = lookup.uniform_subtree_prefix
+            && self.inner.is_symlink_confined_to_prefix(rule_prefix)
+        {
+            return self.inner.exists(&lexical);
+        }
+        if !lookup.has_non_root_deny_ancestor && self.inner.path_has_no_symlinks(&lexical) {
+            return self.inner.exists(&lexical);
         }
         let Ok((effective, probed, followed_symlink)) =
             self.resolve_effective_path_with_stat(&policy, lexical, true, "exists")
@@ -1250,6 +1285,40 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
         let (_, src_eff) = self.assert_access(src, "copyFile", AccessMode::Read, true)?;
         let (_, dst_eff) = self.assert_access(dst, "copyFile", AccessMode::Write, true)?;
         self.inner.copy_file(&src_eff, &dst_eff)
+    }
+
+    fn copy_file_reflink(&mut self, src: &str, dst: &str) -> VfsResult<u64> {
+        let (_, src_eff) = self.assert_access(src, "copyFileReflink", AccessMode::Read, true)?;
+        let (_, dst_eff) = self.assert_access(dst, "copyFileReflink", AccessMode::Write, true)?;
+        self.inner.copy_file_reflink(&src_eff, &dst_eff)
+    }
+
+    fn copy_file_range(
+        &mut self,
+        src: &str,
+        src_off: u64,
+        dst: &str,
+        dst_off: u64,
+        len: u64,
+    ) -> VfsResult<u64> {
+        let (_, src_eff) = self.assert_access(src, "copyFileRange", AccessMode::Read, true)?;
+        let (_, dst_eff) = self.assert_access(dst, "copyFileRange", AccessMode::Write, true)?;
+        self.inner
+            .copy_file_range(&src_eff, src_off, &dst_eff, dst_off, len)
+    }
+
+    fn copy_inode_range(
+        &mut self,
+        src_ino: i64,
+        src_off: u64,
+        dst_ino: i64,
+        dst_off: u64,
+        len: u64,
+    ) -> VfsResult<u64> {
+        self.check_inode_access(src_ino, "copyInodeRange", AccessMode::Read)?;
+        self.check_inode_access(dst_ino, "copyInodeRange", AccessMode::Write)?;
+        self.inner
+            .copy_inode_range(src_ino, src_off, dst_ino, dst_off, len)
     }
 
     fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
@@ -1302,6 +1371,10 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
 
     fn is_symlink_confined_to_prefix(&self, norm_prefix: &str) -> bool {
         self.inner.is_symlink_confined_to_prefix(norm_prefix)
+    }
+
+    fn path_has_no_symlinks(&self, norm_path: &str) -> bool {
+        self.inner.path_has_no_symlinks(norm_path)
     }
 
     fn supports_inode(&self) -> bool {
@@ -1366,17 +1439,20 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
                 (None, norm, readable, writable, read && !readable)
             } else {
                 let lexical = normalize_path_cow(path)?;
-                if let Some((rule_prefix, level)) = policy.uniform_subtree_rule(&lexical)
-                    && self.inner.is_symlink_confined_to_prefix(rule_prefix)
-                {
-                    let level = self.check_access_level(level, &lexical, audit_op, initial_mode)?;
-                    let readable = matches!(level, FsAccessLevel::Rw | FsAccessLevel::Ro);
-                    let writable = level == FsAccessLevel::Rw;
+                let lookup = policy.evaluate_path(&lexical);
+                let lex_access =
+                    self.check_access_level(lookup.access, &lexical, audit_op, initial_mode)?;
+                let skip_probe = (lookup
+                    .uniform_subtree_prefix
+                    .is_some_and(|rp| self.inner.is_symlink_confined_to_prefix(rp)))
+                    || (!lookup.has_non_root_deny_ancestor
+                        && self.inner.path_has_no_symlinks(&lexical));
+                if skip_probe {
+                    let readable = matches!(lex_access, FsAccessLevel::Rw | FsAccessLevel::Ro);
+                    let writable = lex_access == FsAccessLevel::Rw;
                     (None, lexical, readable, writable, read && !readable)
                 } else {
                     let lex_saved = lexical.clone();
-                    let lex_access =
-                        self.check_path_access(&policy, &lexical, audit_op, initial_mode)?;
                     let (eff, _, followed_symlink) = self.resolve_effective_path_with_stat(
                         &policy,
                         lexical,
@@ -1558,12 +1634,16 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
         let Ok(lexical) = normalize_path_cow(path) else {
             return Some(false);
         };
-        if policy.resolve_access_infallible(&lexical) == FsAccessLevel::Deny {
+        let lookup = policy.evaluate_path(&lexical);
+        if lookup.access == FsAccessLevel::Deny {
             return Some(false);
         }
-        if let Some((rule_prefix, _)) = policy.uniform_subtree_rule(&lexical)
+        if let Some(rule_prefix) = lookup.uniform_subtree_prefix
             && self.inner.is_symlink_confined_to_prefix(rule_prefix)
         {
+            return self.inner.exists_shared(&lexical);
+        }
+        if !lookup.has_non_root_deny_ancestor && self.inner.path_has_no_symlinks(&lexical) {
             return self.inner.exists_shared(&lexical);
         }
         let Ok(resolved) =
@@ -1583,12 +1663,31 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
     }
 
     fn readdir_shared(&self, path: &str) -> VfsResult<Option<Vec<VfsDirent>>> {
-        let Some((policy, eff, _)) =
+        let Some((policy, eff, probed)) =
             self.assert_access_shared_with_stat(path, "readdir", AccessMode::Meta, true)?
         else {
             return Ok(None);
         };
-        let Some(mut entries) = self.inner.readdir_shared(&eff)? else {
+        let entries_opt = match probed {
+            ProbedStat::Missing => {
+                return Err(VfsError::new(
+                    VfsErrorCode::Enoent,
+                    "no such file or directory",
+                )
+                .with_path(path)
+                .with_syscall("readdir"));
+            }
+            ProbedStat::Found(st) => {
+                if st.file_type != FileType::Dir {
+                    return Err(VfsError::new(VfsErrorCode::Enotdir, "not a directory")
+                        .with_path(path)
+                        .with_syscall("readdir"));
+                }
+                self.inner.readdir_probed_shared(&eff)?
+            }
+            ProbedStat::Unprobed => self.inner.readdir_shared(&eff)?,
+        };
+        let Some(mut entries) = entries_opt else {
             return Ok(None);
         };
         if let Some(denied) = policy.direct_denied_children(&eff) {
@@ -1598,12 +1697,26 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
     }
 
     fn readlink_shared(&self, path: &str) -> VfsResult<Option<String>> {
-        let Some((eff, _)) =
+        let Some((eff, probed)) =
             self.assert_access_shared_stat_only(path, "readlink", AccessMode::Meta, false)?
         else {
             return Ok(None);
         };
-        self.inner.readlink_shared(&eff)
+        match probed {
+            ProbedStat::Missing => Err(VfsError::new(
+                VfsErrorCode::Enoent,
+                "no such file or directory",
+            )
+            .with_path(path)
+            .with_syscall("readlink")),
+            ProbedStat::Found(st) if st.file_type != FileType::Symlink => Err(VfsError::new(
+                VfsErrorCode::Einval,
+                "invalid argument (not a symlink)",
+            )
+            .with_path(path)
+            .with_syscall("readlink")),
+            _ => self.inner.readlink_shared(&eff),
+        }
     }
 
     fn read_at_into_shared(
@@ -1612,21 +1725,188 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
         offset: u64,
         dst: &mut [u8],
     ) -> VfsResult<Option<usize>> {
-        let Some((eff, _)) =
+        let Some((eff, probed)) =
             self.assert_access_shared_stat_only(path, "readAt", AccessMode::Read, true)?
         else {
             return Ok(None);
         };
-        self.inner.read_at_into_shared(&eff, offset, dst)
+        match probed {
+            ProbedStat::Missing => Err(VfsError::new(
+                VfsErrorCode::Enoent,
+                "no such file or directory",
+            )
+            .with_path(path)
+            .with_syscall("readAt")),
+            ProbedStat::Found(st) => {
+                if st.file_type == FileType::Dir {
+                    return Err(VfsError::new(
+                        VfsErrorCode::Eisdir,
+                        "illegal operation on a directory",
+                    )
+                    .with_path(path)
+                    .with_syscall("readAt"));
+                }
+                if dst.is_empty() || offset >= st.size {
+                    return Ok(Some(0));
+                }
+                self.inner.read_at_into_probed_shared(&eff, offset, dst)
+            }
+            ProbedStat::Unprobed => self.inner.read_at_into_shared(&eff, offset, dst),
+        }
     }
 
     fn read_file_shared(&self, path: &str) -> VfsResult<Option<Vec<u8>>> {
-        let Some((eff, _)) =
+        let Some((eff, probed)) =
             self.assert_access_shared_stat_only(path, "readFile", AccessMode::Read, true)?
         else {
             return Ok(None);
         };
-        self.inner.read_file_shared(&eff)
+        match probed {
+            ProbedStat::Missing => Err(VfsError::new(
+                VfsErrorCode::Enoent,
+                "no such file or directory",
+            )
+            .with_path(path)
+            .with_syscall("readFile")),
+            ProbedStat::Found(st) => {
+                if st.file_type == FileType::Dir {
+                    return Err(VfsError::new(
+                        VfsErrorCode::Eisdir,
+                        "illegal operation on a directory",
+                    )
+                    .with_path(path)
+                    .with_syscall("readFile"));
+                }
+                self.inner.read_file_probed_shared(&eff)
+            }
+            ProbedStat::Unprobed => self.inner.read_file_shared(&eff),
+        }
+    }
+
+    fn probe_path_shared(
+        &self,
+        norm_path: &str,
+        follow_last: bool,
+    ) -> VfsResult<Option<PathResolveOutcome>> {
+        if let PolicySource::Static(ref p) = self.policy
+            && p.is_uniform()
+        {
+            if p.default_access == FsAccessLevel::Deny {
+                return Err(self.deny_err(
+                    norm_path,
+                    "lstat",
+                    VfsErrorCode::Eacces,
+                    "deny rule",
+                    "access denied by capability policy",
+                ));
+            }
+            return self.inner.probe_path_shared(norm_path, follow_last);
+        }
+        let policy = self.current_policy();
+        if policy.is_uniform() {
+            if policy.default_access == FsAccessLevel::Deny {
+                return Err(self.deny_err(
+                    norm_path,
+                    "lstat",
+                    VfsErrorCode::Eacces,
+                    "deny rule",
+                    "access denied by capability policy",
+                ));
+            }
+            return self.inner.probe_path_shared(norm_path, follow_last);
+        }
+        if policy.resolve_access_infallible(norm_path) == FsAccessLevel::Deny {
+            return Err(self.deny_err(
+                norm_path,
+                "lstat",
+                VfsErrorCode::Eacces,
+                "deny rule",
+                "access denied by capability policy",
+            ));
+        }
+        let Some(outcome) = self.inner.probe_path_shared(norm_path, follow_last)? else {
+            return Ok(None);
+        };
+        match &outcome {
+            PathResolveOutcome::Symlink { link_path, .. }
+                if policy.resolve_access_infallible(link_path) == FsAccessLevel::Deny =>
+            {
+                return Err(self.deny_err(
+                    link_path,
+                    "lstat",
+                    VfsErrorCode::Eacces,
+                    "deny rule",
+                    "access denied by capability policy",
+                ));
+            }
+            PathResolveOutcome::NotDir { at_path }
+                if policy.resolve_access_infallible(at_path) == FsAccessLevel::Deny =>
+            {
+                return Err(self.deny_err(
+                    at_path,
+                    "lstat",
+                    VfsErrorCode::Eacces,
+                    "deny rule",
+                    "access denied by capability policy",
+                ));
+            }
+            _ => {}
+        }
+        Ok(Some(outcome))
+    }
+
+    fn read_at_into_probed_shared(
+        &self,
+        norm_path: &str,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        if let PolicySource::Static(ref p) = self.policy
+            && p.is_uniform()
+        {
+            self.check_access_level(p.default_access, norm_path, "readAt", AccessMode::Read)?;
+            return self.inner.read_at_into_probed_shared(norm_path, offset, dst);
+        }
+        let policy = self.current_policy();
+        if policy.is_uniform() {
+            self.check_access_level(policy.default_access, norm_path, "readAt", AccessMode::Read)?;
+            return self.inner.read_at_into_probed_shared(norm_path, offset, dst);
+        }
+        self.read_at_into_shared(norm_path, offset, dst)
+    }
+
+    fn read_file_probed_shared(&self, norm_path: &str) -> VfsResult<Option<Vec<u8>>> {
+        if let PolicySource::Static(ref p) = self.policy
+            && p.is_uniform()
+        {
+            self.check_access_level(p.default_access, norm_path, "readFile", AccessMode::Read)?;
+            return self.inner.read_file_probed_shared(norm_path);
+        }
+        let policy = self.current_policy();
+        if policy.is_uniform() {
+            self.check_access_level(policy.default_access, norm_path, "readFile", AccessMode::Read)?;
+            return self.inner.read_file_probed_shared(norm_path);
+        }
+        self.read_file_shared(norm_path)
+    }
+
+    fn readdir_probed_shared(&self, norm_path: &str) -> VfsResult<Option<Vec<VfsDirent>>> {
+        if let PolicySource::Static(ref p) = self.policy
+            && p.is_uniform()
+        {
+            self.check_access_level(p.default_access, norm_path, "readdir", AccessMode::Meta)?;
+            return self.inner.readdir_probed_shared(norm_path);
+        }
+        let policy = self.current_policy();
+        if policy.is_uniform() {
+            self.check_access_level(policy.default_access, norm_path, "readdir", AccessMode::Meta)?;
+            return self.inner.readdir_probed_shared(norm_path);
+        }
+        self.readdir_shared(norm_path)
+    }
+
+    fn get_rev_shared(&self) -> VfsResult<Option<i64>> {
+        self.inner.get_rev_shared()
     }
 
     fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
@@ -1746,5 +2026,582 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
     #[inline]
     fn exit_dir_cache_scope(&mut self) {
         self.inner.exit_dir_cache_scope();
+    }
+}
+
+#[cfg(test)]
+mod reflink_policy_tests {
+    use super::*;
+    use crate::{MemoryVfs, MountVfs, SqliteVfs, SqliteVfsOptions};
+
+    #[test]
+    fn policy_vfs_and_mount_vfs_enforce_acl_and_forward_cas_reflink() {
+        let mut root = SqliteVfs::new(SqliteVfsOptions::default()).unwrap();
+        root.mkdir("/work", MkdirOptions { recursive: true, mode: None })
+            .unwrap();
+        root.mkdir("/secret", MkdirOptions { recursive: true, mode: None })
+            .unwrap();
+        root.mkdir("/ro", MkdirOptions { recursive: true, mode: None })
+            .unwrap();
+        root.write_file("/work/a.bin", &vec![0x5a; 128 * 1024], WriteFileOptions::default())
+            .unwrap();
+        root.write_file("/secret/key", b"top-secret", WriteFileOptions::default())
+            .unwrap();
+        root.write_file("/ro/readme", b"readonly", WriteFileOptions::default())
+            .unwrap();
+        root.symlink("/secret/key", "/work/escape_link").unwrap();
+
+        let mut mount = MountVfs::new(Box::new(root));
+        mount
+            .mount("/tmp", Box::new(MemoryVfs::new()))
+            .unwrap();
+
+        let mut policy = PolicyVfs::new(
+            mount,
+            PolicyVfsOptions {
+                rules: vec![
+                    FsPolicyRule {
+                        prefix: "/work".to_string(),
+                        access: FsAccessLevel::Rw,
+                    },
+                    FsPolicyRule {
+                        prefix: "/tmp".to_string(),
+                        access: FsAccessLevel::Rw,
+                    },
+                    FsPolicyRule {
+                        prefix: "/ro".to_string(),
+                        access: FsAccessLevel::Ro,
+                    },
+                    FsPolicyRule {
+                        prefix: "/secret".to_string(),
+                        access: FsAccessLevel::Deny,
+                    },
+                ],
+                default_access: FsAccessLevel::Deny,
+                on_audit: None,
+            },
+        )
+        .unwrap();
+
+        // Allowed same-mount RW reflink forwards cleanly.
+        assert_eq!(
+            policy.copy_file_reflink("/work/a.bin", "/work/b.bin").unwrap(),
+            128 * 1024
+        );
+        assert_eq!(policy.read_file("/work/b.bin").unwrap().len(), 128 * 1024);
+
+        // Allowed cross-mount copy (/work SqliteVfs -> /tmp MemoryVfs) streams cleanly.
+        assert_eq!(
+            policy.copy_file_reflink("/work/a.bin", "/tmp/c.bin").unwrap(),
+            128 * 1024
+        );
+        assert_eq!(policy.read_file("/tmp/c.bin").unwrap().len(), 128 * 1024);
+
+        // Policy deny on src blocks copy_file_reflink & copy_file_range.
+        let err = policy
+            .copy_file_reflink("/secret/key", "/work/leaked")
+            .unwrap_err();
+        assert!(err.is_code(VfsErrorCode::Eacces));
+        let err_range = policy
+            .copy_file_range("/secret/key", 0, "/work/b.bin", 0, 10)
+            .unwrap_err();
+        assert!(err_range.is_code(VfsErrorCode::Eacces));
+
+        // Symlink escape pointing into /secret is blocked!
+        let err_sym = policy
+            .copy_file_reflink("/work/escape_link", "/work/leaked2")
+            .unwrap_err();
+        assert!(err_sym.is_code(VfsErrorCode::Eacces));
+
+        // Policy RO on dst blocks copy_file_reflink, copy_file_range, and copy_inode_range.
+        let err_ro = policy
+            .copy_file_reflink("/work/a.bin", "/ro/overwrite")
+            .unwrap_err();
+        assert!(err_ro.is_code(VfsErrorCode::Erofs));
+        let err_ro_range = policy
+            .copy_file_range("/work/a.bin", 0, "/ro/readme", 0, 8)
+            .unwrap_err();
+        assert!(err_ro_range.is_code(VfsErrorCode::Erofs));
+
+        // Inode-level copy_inode_range respects RO / RW policy.
+        let src_ino = policy.open_inode_with_mode("/ro/readme", true, true, false).unwrap();
+        let dst_ro_ino = policy.open_inode_with_mode("/ro/readme", true, true, false).unwrap();
+        let dst_rw_ino = policy.open_inode_with_mode("/work/b.bin", true, true, true).unwrap();
+        let err_ino_ro = policy
+            .copy_inode_range(src_ino, 0, dst_ro_ino, 0, 4)
+            .unwrap_err();
+        assert!(err_ino_ro.is_code(VfsErrorCode::Erofs));
+        assert_eq!(
+            policy.copy_inode_range(src_ino, 0, dst_rw_ino, 0, 8).unwrap(),
+            8
+        );
+        assert_eq!(policy.read_at("/work/b.bin", 0, 8).unwrap(), b"readonly");
+        policy.close_inode(src_ino);
+        policy.close_inode(dst_ro_ino);
+        policy.close_inode(dst_rw_ino);
+    }
+
+    #[test]
+    fn deep_12_level_and_4thread_concurrent_shared_read_bench_and_security() {
+        use std::fs;
+        use std::sync::{Arc, Barrier, Mutex};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+        use std::time::Instant;
+
+        use crate::{HostRoVfs, OverlayVfs, OverlayVfsOptions, VfsRwLock};
+
+        // Counting wrapper to measure exact inner VFS dispatch calls on deep trees.
+        struct CountingVfs<Inner: Vfs> {
+            inner: Inner,
+            lstat_shared_calls: Arc<AtomicUsize>,
+            probe_shared_calls: Arc<AtomicUsize>,
+            read_at_shared_calls: Arc<AtomicUsize>,
+            read_at_probed_calls: Arc<AtomicUsize>,
+        }
+        impl<Inner: Vfs> Vfs for CountingVfs<Inner> {
+            fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> { self.inner.read_file(path) }
+            fn write_file(&mut self, path: &str, data: &[u8], opts: WriteFileOptions) -> VfsResult<()> { self.inner.write_file(path, data, opts) }
+            fn append_file(&mut self, path: &str, data: &[u8]) -> VfsResult<()> { self.inner.append_file(path, data) }
+            fn truncate(&mut self, path: &str, length: u64) -> VfsResult<()> { self.inner.truncate(path, length) }
+            fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> { self.inner.read_at(path, offset, length) }
+            fn read_at_into(&mut self, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<usize> { self.inner.read_at_into(path, offset, dst) }
+            fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> { self.inner.write_at(path, offset, data) }
+            fn mkdir(&mut self, path: &str, opts: MkdirOptions) -> VfsResult<()> { self.inner.mkdir(path, opts) }
+            fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> { self.inner.readdir(path) }
+            fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> { self.inner.rmdir(path, recursive) }
+            fn stat(&mut self, path: &str) -> VfsResult<VfsStat> { self.inner.stat(path) }
+            fn lstat(&mut self, path: &str) -> VfsResult<VfsStat> { self.inner.lstat(path) }
+            fn exists(&mut self, path: &str) -> bool { self.inner.exists(path) }
+            fn unlink(&mut self, path: &str) -> VfsResult<()> { self.inner.unlink(path) }
+            fn rm(&mut self, path: &str, opts: RmOptions) -> VfsResult<()> { self.inner.rm(path, opts) }
+            fn rename(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> { self.inner.rename(old_path, new_path) }
+            fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> { self.inner.copy_file(src, dst) }
+            fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> { self.inner.chmod(path, mode) }
+            fn utimes(&mut self, path: &str, atime_ms: i64, mtime_ms: i64) -> VfsResult<()> { self.inner.utimes(path, atime_ms, mtime_ms) }
+            fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> { self.inner.symlink(target, link_path) }
+            fn readlink(&mut self, path: &str) -> VfsResult<String> { self.inner.readlink(path) }
+            fn realpath(&mut self, path: &str) -> VfsResult<String> { self.inner.realpath(path) }
+            fn link(&mut self, existing_path: &str, new_path: &str) -> VfsResult<()> { self.inner.link(existing_path, new_path) }
+            crate::delegate_vfs_tx_and_snapshot!(self => self.inner);
+            fn may_have_cross_mount_symlinks(&self) -> bool { self.inner.may_have_cross_mount_symlinks() }
+            fn may_have_any_symlinks(&self) -> bool { self.inner.may_have_any_symlinks() }
+            fn is_symlink_confined_to_prefix(&self, norm_prefix: &str) -> bool { self.inner.is_symlink_confined_to_prefix(norm_prefix) }
+            fn path_has_no_symlinks(&self, norm_path: &str) -> bool { self.inner.path_has_no_symlinks(norm_path) }
+            fn supports_inode(&self) -> bool { self.inner.supports_inode() }
+            fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> { self.inner.open_inode(path, follow_last) }
+            fn open_inode_with_mode(&mut self, path: &str, follow_last: bool, read: bool, write: bool) -> VfsResult<i64> { self.inner.open_inode_with_mode(path, follow_last, read, write) }
+            fn open_inode_with_stat(&mut self, path: &str, follow_last: bool, read: bool, write: bool) -> VfsResult<(i64, VfsStat)> { self.inner.open_inode_with_stat(path, follow_last, read, write) }
+            fn close_inode(&mut self, ino: i64) { self.inner.close_inode(ino) }
+            fn stat_inode(&mut self, ino: i64) -> VfsResult<VfsStat> { self.inner.stat_inode(ino) }
+            fn stat_inode_shared(&self, ino: i64) -> VfsResult<Option<VfsStat>> { self.inner.stat_inode_shared(ino) }
+            fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> { self.inner.read_inode_at(ino, offset, length) }
+            fn read_inode_at_into(&mut self, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<usize> { self.inner.read_inode_at_into(ino, offset, dst) }
+            fn read_inode_at_into_shared(&self, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<Option<usize>> { self.inner.read_inode_at_into_shared(ino, offset, dst) }
+            fn stat_shared(&self, path: &str) -> VfsResult<Option<VfsStat>> { self.inner.stat_shared(path) }
+            fn lstat_shared(&self, path: &str) -> VfsResult<Option<VfsStat>> {
+                self.lstat_shared_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.lstat_shared(path)
+            }
+            fn exists_shared(&self, path: &str) -> Option<bool> { self.inner.exists_shared(path) }
+            fn readdir_shared(&self, path: &str) -> VfsResult<Option<Vec<VfsDirent>>> { self.inner.readdir_shared(path) }
+            fn readlink_shared(&self, path: &str) -> VfsResult<Option<String>> { self.inner.readlink_shared(path) }
+            fn read_at_into_shared(&self, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<Option<usize>> {
+                self.read_at_shared_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.read_at_into_shared(path, offset, dst)
+            }
+            fn read_file_shared(&self, path: &str) -> VfsResult<Option<Vec<u8>>> { self.inner.read_file_shared(path) }
+            fn probe_path_shared(&self, norm_path: &str, follow_last: bool) -> VfsResult<Option<PathResolveOutcome>> {
+                self.probe_shared_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.probe_path_shared(norm_path, follow_last)
+            }
+            fn read_at_into_probed_shared(&self, norm_path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<Option<usize>> {
+                self.read_at_probed_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.read_at_into_probed_shared(norm_path, offset, dst)
+            }
+            fn read_file_probed_shared(&self, norm_path: &str) -> VfsResult<Option<Vec<u8>>> { self.inner.read_file_probed_shared(norm_path) }
+            fn readdir_probed_shared(&self, norm_path: &str) -> VfsResult<Option<Vec<VfsDirent>>> { self.inner.readdir_probed_shared(norm_path) }
+            fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> { self.inner.write_inode_at(ino, offset, data) }
+            fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> { self.inner.append_inode(ino, data) }
+            fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> { self.inner.truncate_inode(ino, length) }
+            fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> { self.inner.readdir_inode(ino) }
+            fn probe_path(&mut self, norm_path: &str, follow_last: bool) -> VfsResult<PathResolveOutcome> { self.inner.probe_path(norm_path, follow_last) }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let deep_rel = "d01/d02/d03/d04/d05/d06/d07/d08/d09/d10/d11/d12";
+        let host_deep = tmp.path().join(deep_rel);
+        fs::create_dir_all(&host_deep).unwrap();
+        let payload = vec![0x42u8; 64 * 1024];
+        fs::write(host_deep.join("leaf.bin"), &payload).unwrap();
+        for i in 0..16 {
+            fs::write(host_deep.join(format!("item_{i:02}.txt")), b"entry").unwrap();
+        }
+        fs::create_dir_all(tmp.path().join("secret")).unwrap();
+        fs::write(tmp.path().join("secret/key.txt"), b"top-secret").unwrap();
+        fs::create_dir_all(tmp.path().join("list_only")).unwrap();
+        fs::write(tmp.path().join("list_only/meta.txt"), b"no-read").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                "../../../../../../../../../../../../secret/key.txt",
+                host_deep.join("escape_secret"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("leaf.bin", host_deep.join("good_link")).unwrap();
+        }
+
+        let lstat_cnt = Arc::new(AtomicUsize::new(0));
+        let probe_cnt = Arc::new(AtomicUsize::new(0));
+        let read_at_cnt = Arc::new(AtomicUsize::new(0));
+        let read_probed_cnt = Arc::new(AtomicUsize::new(0));
+        let counted_ro = CountingVfs {
+            inner: HostRoVfs::new(tmp.path()).unwrap(),
+            lstat_shared_calls: Arc::clone(&lstat_cnt),
+            probe_shared_calls: Arc::clone(&probe_cnt),
+            read_at_shared_calls: Arc::clone(&read_at_cnt),
+            read_at_probed_calls: Arc::clone(&read_probed_cnt),
+        };
+
+        let mut mem = MemoryVfs::new();
+        mem.write_file(
+            &format!("/{deep_rel}/leaf.bin"),
+            &payload,
+            WriteFileOptions { recursive: true, mode: None },
+        )
+        .unwrap();
+        mem.write_file(
+            "/secret/key.txt",
+            b"mem-secret",
+            WriteFileOptions { recursive: true, mode: None },
+        )
+        .unwrap();
+        mem.write_file(
+            "/deny_file",
+            b"not-a-dir",
+            WriteFileOptions { recursive: true, mode: None },
+        )
+        .unwrap();
+
+        let mut mount = MountVfs::new(Box::new(SqliteVfs::in_memory().unwrap()));
+        mount
+            .mount("/work", Box::new(OverlayVfs::new(OverlayVfsOptions::new(tmp.path())).unwrap()))
+            .unwrap();
+        mount.mount("/ro", Box::new(counted_ro)).unwrap();
+        mount.mount("/mem", Box::new(mem)).unwrap();
+
+        let policy = PolicyVfs::new(
+            mount,
+            PolicyVfsOptions {
+                rules: vec![
+                    FsPolicyRule { prefix: "/work".to_string(), access: FsAccessLevel::Rw },
+                    FsPolicyRule { prefix: "/work/secret".to_string(), access: FsAccessLevel::Deny },
+                    FsPolicyRule { prefix: "/work/list_only".to_string(), access: FsAccessLevel::List },
+                    FsPolicyRule { prefix: "/ro".to_string(), access: FsAccessLevel::Ro },
+                    FsPolicyRule { prefix: "/ro/secret".to_string(), access: FsAccessLevel::Deny },
+                    FsPolicyRule { prefix: "/mem".to_string(), access: FsAccessLevel::Rw },
+                    FsPolicyRule { prefix: "/mem/secret".to_string(), access: FsAccessLevel::Deny },
+                    FsPolicyRule { prefix: "/mem/deny_file".to_string(), access: FsAccessLevel::Deny },
+                    FsPolicyRule { prefix: "/mem/deny_file/reallowed".to_string(), access: FsAccessLevel::Rw },
+                ],
+                default_access: FsAccessLevel::Deny,
+                on_audit: None,
+            },
+        )
+        .unwrap();
+
+        let rw_vfs = Arc::new(VfsRwLock::new(Box::new(policy) as Box<dyn Vfs>));
+        let ro_leaf = format!("/ro/{deep_rel}/leaf.bin");
+        let work_leaf = format!("/work/{deep_rel}/leaf.bin");
+        let work_dir = format!("/work/{deep_rel}");
+        let mem_leaf = format!("/mem/{deep_rel}/leaf.bin");
+
+        // 1. Verify exact O(1) single-pass inner dispatch count on 12-level `lstat_shared` & `read_at_into_shared`.
+        {
+            let g = rw_vfs.read().unwrap();
+            lstat_cnt.store(0, Ordering::Relaxed);
+            probe_cnt.store(0, Ordering::Relaxed);
+            let st = g.lstat_shared(&ro_leaf).unwrap().unwrap();
+            assert_eq!(st.size, payload.len() as u64);
+            let lstat_calls_1 = lstat_cnt.load(Ordering::Relaxed);
+            let probe_calls_1 = probe_cnt.load(Ordering::Relaxed);
+            assert_eq!(lstat_calls_1, 0, "lstat_shared must not do O(D) prefix lstat loop");
+            assert_eq!(probe_calls_1, 1, "lstat_shared must do exactly 1 single-pass probe_path_shared");
+
+            lstat_cnt.store(0, Ordering::Relaxed);
+            probe_cnt.store(0, Ordering::Relaxed);
+            read_at_cnt.store(0, Ordering::Relaxed);
+            read_probed_cnt.store(0, Ordering::Relaxed);
+            let mut buf = [0u8; 4096];
+            let n = g.read_at_into_shared(&ro_leaf, 0, &mut buf).unwrap().unwrap();
+            assert_eq!(n, 4096);
+            let lstat_calls_read = lstat_cnt.load(Ordering::Relaxed);
+            let probe_calls_read = probe_cnt.load(Ordering::Relaxed);
+            let read_calls = read_at_cnt.load(Ordering::Relaxed);
+            let read_probed_calls = read_probed_cnt.load(Ordering::Relaxed);
+            assert_eq!(lstat_calls_read, 0);
+            assert_eq!(probe_calls_read, 1);
+            assert_eq!(read_calls, 0);
+            assert_eq!(read_probed_calls, 1);
+            println!(
+                "[deep-12 calls] lstat_shared->(inner_lstat={lstat_calls_1}, probe_shared={probe_calls_1}) read_at_shared->(inner_lstat={lstat_calls_read}, probe_shared={probe_calls_read}, read_probed={read_probed_calls})"
+            );
+        }
+
+        // 2. Deep 12-level throughput benchmark (OverlayVfs, HostRoVfs, MemoryVfs).
+        let iters = 1000usize;
+        {
+            let g = rw_vfs.read().unwrap();
+            let mut buf = vec![0u8; 4096];
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let st = g.lstat_shared(&work_leaf).unwrap().unwrap();
+                assert_eq!(st.size, payload.len() as u64);
+            }
+            let ov_lstat_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let n = g.read_at_into_shared(&work_leaf, 4096, &mut buf).unwrap().unwrap();
+                assert_eq!(n, 4096);
+            }
+            let ov_read_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t2 = Instant::now();
+            for _ in 0..iters {
+                let st = g.lstat_shared(&mem_leaf).unwrap().unwrap();
+                assert_eq!(st.size, payload.len() as u64);
+            }
+            let mem_lstat_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t3 = Instant::now();
+            for _ in 0..iters {
+                let n = g.read_at_into_shared(&mem_leaf, 4096, &mut buf).unwrap().unwrap();
+                assert_eq!(n, 4096);
+            }
+            let mem_read_us = t3.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            println!(
+                "[deep-12 latency] overlay_lstat={ov_lstat_us:.2}us overlay_read_at={ov_read_us:.2}us mem_lstat={mem_lstat_us:.2}us mem_read_at={mem_read_us:.2}us"
+            );
+        }
+
+        // 3. 4-thread concurrent `pread` + `readdir` scaling + strict security enforcement under concurrency.
+        let work_iters_per_thread = 400usize;
+        let run_rw = |threads: usize| -> f64 {
+            let barrier = Arc::new(Barrier::new(threads));
+            let t_start = Instant::now();
+            let mut handles = Vec::with_capacity(threads);
+            for tid in 0..threads {
+                let vfs = Arc::clone(&rw_vfs);
+                let b = Arc::clone(&barrier);
+                let leaf = work_leaf.clone();
+                let dir = work_dir.clone();
+                handles.push(thread::spawn(move || {
+                    let mut buf = vec![0u8; 4096];
+                    b.wait();
+                    for i in 0..work_iters_per_thread {
+                        let g = vfs.read().unwrap();
+                        let off = (((tid + i) * 4096) % (60 * 1024)) as u64;
+                        let n = g.read_at_into_shared(&leaf, off, &mut buf).unwrap().unwrap();
+                        assert_eq!(n, 4096);
+                        if i % 4 == 0 {
+                            let ents = g.readdir_shared(&dir).unwrap().unwrap();
+                            assert!(ents.len() >= 17);
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            let secs = t_start.elapsed().as_secs_f64();
+            (threads * work_iters_per_thread) as f64 / secs
+        };
+        let t1_ops = run_rw(1);
+        let t4_ops = run_rw(4);
+
+        // Concurrent 4-thread PolicyVfs security invariant checks (symlink escape, traversal, List-only, ENOTDIR oracle).
+        {
+            let sec_barrier = Arc::new(Barrier::new(4));
+            let mut sec_handles = Vec::with_capacity(4);
+            let escape_link = format!("/work/{deep_rel}/escape_secret");
+            let good_link = format!("/work/{deep_rel}/good_link");
+            let traversal = format!("/work/{deep_rel}/../../../../../../../../../../../../secret/key.txt");
+            for _ in 0..4usize {
+                let vfs = Arc::clone(&rw_vfs);
+                let b = Arc::clone(&sec_barrier);
+                let escape_link = escape_link.clone();
+                let good_link = good_link.clone();
+                let traversal = traversal.clone();
+                sec_handles.push(thread::spawn(move || {
+                    let mut buf = [0u8; 64];
+                    b.wait();
+                    let g = vfs.read().unwrap();
+                    // Direct deny & traversal blocked
+                    assert_eq!(
+                        g.read_at_into_shared("/work/secret/key.txt", 0, &mut buf).unwrap_err().code,
+                        VfsErrorCode::Eacces
+                    );
+                    assert_eq!(
+                        g.read_at_into_shared(&traversal, 0, &mut buf).unwrap_err().code,
+                        VfsErrorCode::Eacces
+                    );
+                    // List-only allows stat/readdir but denies read
+                    assert!(g.stat_shared("/work/list_only/meta.txt").unwrap().is_some());
+                    assert_eq!(
+                        g.read_at_into_shared("/work/list_only/meta.txt", 0, &mut buf).unwrap_err().code,
+                        VfsErrorCode::Eacces
+                    );
+                    // Denied child omitted from parent readdir_shared
+                    let root_work = g.readdir_shared("/work").unwrap().unwrap();
+                    assert!(!root_work.iter().any(|e| e.name == "secret"));
+                    // ENOTDIR oracle through Deny ancestor returns EACCES (not ENOTDIR!)
+                    assert_eq!(
+                        g.stat_shared("/mem/deny_file/reallowed/child").unwrap_err().code,
+                        VfsErrorCode::Eacces
+                    );
+                    // Symlink pointing to denied target blocked, valid internal symlink allowed
+                    #[cfg(unix)]
+                    {
+                        assert_eq!(
+                            g.read_at_into_shared(&escape_link, 0, &mut buf).unwrap_err().code,
+                            VfsErrorCode::Eacces
+                        );
+                        assert_eq!(
+                            g.stat_shared(&escape_link).unwrap_err().code,
+                            VfsErrorCode::Eacces
+                        );
+                        assert_eq!(
+                            g.read_at_into_shared(&good_link, 0, &mut buf).unwrap(),
+                            Some(64)
+                        );
+                    }
+                    #[cfg(not(unix))]
+                    let _ = (&escape_link, &good_link);
+                }));
+            }
+            for h in sec_handles {
+                h.join().unwrap();
+            }
+        }
+
+        // Compare against serialized Mutex on identical PolicyVfs(MountVfs(OverlayVfs)).
+        let mut mount_m = MountVfs::new(Box::new(SqliteVfs::in_memory().unwrap()));
+        mount_m
+            .mount("/work", Box::new(OverlayVfs::new(OverlayVfsOptions::new(tmp.path())).unwrap()))
+            .unwrap();
+        let policy_m = PolicyVfs::new(
+            mount_m,
+            PolicyVfsOptions {
+                rules: vec![
+                    FsPolicyRule { prefix: "/work".to_string(), access: FsAccessLevel::Rw },
+                    FsPolicyRule { prefix: "/work/secret".to_string(), access: FsAccessLevel::Deny },
+                ],
+                default_access: FsAccessLevel::Deny,
+                on_audit: None,
+            },
+        )
+        .unwrap();
+        let mtx_vfs: Arc<Mutex<Box<dyn Vfs>>> = Arc::new(Mutex::new(Box::new(policy_m)));
+        let barrier_m = Arc::new(Barrier::new(4));
+        let tm_start = Instant::now();
+        let mut m_handles = Vec::with_capacity(4);
+        for tid in 0..4usize {
+            let vfs = Arc::clone(&mtx_vfs);
+            let b = Arc::clone(&barrier_m);
+            let leaf = work_leaf.clone();
+            let dir = work_dir.clone();
+            m_handles.push(thread::spawn(move || {
+                let mut buf = vec![0u8; 4096];
+                b.wait();
+                for i in 0..work_iters_per_thread {
+                    let mut g = vfs.lock().unwrap();
+                    let off = (((tid + i) * 4096) % (60 * 1024)) as u64;
+                    let n = g.read_at_into(&leaf, off, &mut buf).unwrap();
+                    assert_eq!(n, 4096);
+                    if i % 4 == 0 {
+                        let ents = g.readdir(&dir).unwrap();
+                        assert!(ents.len() >= 17);
+                    }
+                }
+            }));
+        }
+        for h in m_handles {
+            h.join().unwrap();
+        }
+        let mtx4_ops = (4 * work_iters_per_thread) as f64 / tm_start.elapsed().as_secs_f64();
+        println!(
+            "[4-thread overlay read+readdir] rwlock_1t={t1_ops:.0} ops/s rwlock_4t={t4_ops:.0} ops/s ({:.2}x scaling) mutex_4t={mtx4_ops:.0} ops/s ({:.2}x vs mutex)",
+            t4_ops / t1_ops.max(1.0),
+            t4_ops / mtx4_ops.max(1.0),
+        );
+
+        // 4. 4-thread concurrent unlocked OS `pread()` scaling on open inode handles (VfsRwLock vs Mutex).
+        let open_ino = {
+            let mut g = rw_vfs.write().unwrap();
+            let (ino, _) = g.open_inode_with_stat(&work_leaf, true, true, false).unwrap();
+            ino
+        };
+        let pread_iters = 4000usize;
+        let run_pread = |threads: usize| -> f64 {
+            let barrier = Arc::new(Barrier::new(threads));
+            let t0 = Instant::now();
+            let mut hs = Vec::with_capacity(threads);
+            for tid in 0..threads {
+                let vfs = Arc::clone(&rw_vfs);
+                let b = Arc::clone(&barrier);
+                hs.push(thread::spawn(move || {
+                    let mut buf = vec![0u8; 4096];
+                    b.wait();
+                    let g = vfs.read().unwrap();
+                    for i in 0..pread_iters {
+                        let off = (((tid + i) * 4096) % (60 * 1024)) as u64;
+                        let n = g.read_inode_at_into_shared(open_ino, off, &mut buf).unwrap().unwrap();
+                        assert_eq!(n, 4096);
+                    }
+                }));
+            }
+            for h in hs {
+                h.join().unwrap();
+            }
+            (threads * pread_iters) as f64 / t0.elapsed().as_secs_f64()
+        };
+        let pread_1t = run_pread(1);
+        let pread_4t = run_pread(4);
+        let mtx_ino = {
+            let mut g = mtx_vfs.lock().unwrap();
+            let (ino, _) = g.open_inode_with_stat(&work_leaf, true, true, false).unwrap();
+            ino
+        };
+        let b_pm = Arc::new(Barrier::new(4));
+        let t_pm = Instant::now();
+        let mut pm_hs = Vec::with_capacity(4);
+        for tid in 0..4usize {
+            let vfs = Arc::clone(&mtx_vfs);
+            let b = Arc::clone(&b_pm);
+            pm_hs.push(thread::spawn(move || {
+                let mut buf = vec![0u8; 4096];
+                b.wait();
+                for i in 0..pread_iters {
+                    let mut g = vfs.lock().unwrap();
+                    let off = (((tid + i) * 4096) % (60 * 1024)) as u64;
+                    let n = g.read_inode_at_into(mtx_ino, off, &mut buf).unwrap();
+                    assert_eq!(n, 4096);
+                }
+            }));
+        }
+        for h in pm_hs {
+            h.join().unwrap();
+        }
+        let pread_mtx4 = (4 * pread_iters) as f64 / t_pm.elapsed().as_secs_f64();
+        println!(
+            "[4-thread overlay pread inode] rwlock_1t={pread_1t:.0} ops/s rwlock_4t={pread_4t:.0} ops/s ({:.2}x scaling) mutex_4t={pread_mtx4:.0} ops/s ({:.2}x vs mutex)",
+            pread_4t / pread_1t.max(1.0),
+            pread_4t / pread_mtx4.max(1.0),
+        );
+        rw_vfs.write().unwrap().close_inode(open_ino);
+        mtx_vfs.lock().unwrap().close_inode(mtx_ino);
     }
 }
