@@ -225,35 +225,34 @@ fn sample_memory(label: &str) -> MemorySample {
                 phys_footprint_bytes = Some(info.ri_phys_footprint);
             }
         }
-        return MemorySample {
+        MemorySample {
             label: label.to_string(),
             resident_mib: round2(resident_bytes as f64 / (1024.0 * 1024.0)),
             phys_footprint_mib: phys_footprint_bytes
                 .map(|b| round2(b as f64 / (1024.0 * 1024.0))),
             peak_rss_mib: round2(peak_rss_bytes as f64 / (1024.0 * 1024.0)),
-        };
+        }
     }
 
     #[cfg(target_os = "linux")]
     {
         let mut resident_bytes: u64 = 0;
-        if let Ok(statm) = fs::read_to_string("/proc/self/statm") {
-            if let Some(res_pages) = statm
+        if let Ok(statm) = fs::read_to_string("/proc/self/statm")
+            && let Some(res_pages) = statm
                 .split_whitespace()
                 .nth(1)
                 .and_then(|s| s.parse::<u64>().ok())
-            {
-                // SAFETY: `sysconf(_SC_PAGESIZE)` is infallible POSIX query.
-                let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-                resident_bytes = res_pages.saturating_mul(page_size);
-            }
+        {
+            // SAFETY: `sysconf(_SC_PAGESIZE)` is infallible POSIX query.
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+            resident_bytes = res_pages.saturating_mul(page_size);
         }
-        return MemorySample {
+        MemorySample {
             label: label.to_string(),
             resident_mib: round2(resident_bytes as f64 / (1024.0 * 1024.0)),
             phys_footprint_mib: None,
             peak_rss_mib: round2(peak_rss_bytes as f64 / (1024.0 * 1024.0)),
-        };
+        }
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -1106,8 +1105,8 @@ fn build_elf_http_tx_16m(port: u16) -> Vec<u8> {
 
     // 48-byte HTTP/1.0 POST header at [sp+112..sp+160]
     let hdr: &[u8; 48] = b"POST /16m HTTP/1.0\r\nContent-Length: 16777216\r\n\r\n";
-    for (i, chunk) in hdr.chunks_exact(8).enumerate() {
-        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+    for (i, chunk) in hdr.as_chunks::<8>().0.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
         a.mov_u64(9, w);
         a.str_x(9, SP, 112 + (i as u16) * 8);
     }
@@ -1225,16 +1224,16 @@ fn build_elf_copy_file_range_16m(total_bytes: u64) -> Vec<u8> {
 
     // "/work/cfr_src.bin\0" (24 bytes padded) at [sp+112..sp+136]
     let src_path: &[u8; 24] = b"/work/cfr_src.bin\0\0\0\0\0\0\0";
-    for (i, chunk) in src_path.chunks_exact(8).enumerate() {
-        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+    for (i, chunk) in src_path.as_chunks::<8>().0.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
         a.mov_u64(9, w);
         a.str_x(9, SP, 112 + (i as u16) * 8);
     }
 
     // "/work/cfr_dst.bin\0" (24 bytes padded) at [sp+144..sp+168]
     let dst_path: &[u8; 24] = b"/work/cfr_dst.bin\0\0\0\0\0\0\0";
-    for (i, chunk) in dst_path.chunks_exact(8).enumerate() {
-        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+    for (i, chunk) in dst_path.as_chunks::<8>().0.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
         a.mov_u64(9, w);
         a.str_x(9, SP, 144 + (i as u16) * 8);
     }

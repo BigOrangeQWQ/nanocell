@@ -723,10 +723,8 @@ fn parse_repo_config(vfs: &mut dyn Vfs, repo_root: &str, git_dir: &str) -> Resul
                     cfg.status_color_always = true;
                 }
             }
-            "diff" => {
-                if key == "renames" || key == "submodule" {
-                    cfg.unsupported_status_config = true;
-                }
+            "diff" if key == "renames" || key == "submodule" => {
+                cfg.unsupported_status_config = true;
             }
             _ => {}
         }
@@ -801,10 +799,7 @@ fn exec_parsed_command(
                     RevParseItem::AbbrevRefHead => {
                         let head = match &cached_head {
                             Some(h) => h,
-                            None => {
-                                cached_head = Some(read_head(vfs, &repo.git_dir)?);
-                                cached_head.as_ref().unwrap()
-                            }
+                            None => cached_head.insert(read_head(vfs, &repo.git_dir)?),
                         };
                         match head {
                             HeadRef::Symbolic {
@@ -829,10 +824,7 @@ fn exec_parsed_command(
                     RevParseItem::Head => {
                         let head = match &cached_head {
                             Some(h) => h,
-                            None => {
-                                cached_head = Some(read_head(vfs, &repo.git_dir)?);
-                                cached_head.as_ref().unwrap()
-                            }
+                            None => cached_head.insert(read_head(vfs, &repo.git_dir)?),
                         };
                         let oid = match head {
                             HeadRef::Symbolic { oid: Some(oid), .. } => oid,
@@ -2330,9 +2322,7 @@ fn make_relative_path(from_dir: &str, target: &str) -> String {
     }
 
     let mut out_parts: Vec<&str> = Vec::with_capacity(from_parts.len() + target_parts.len());
-    for _ in common..from_parts.len() {
-        out_parts.push("..");
-    }
+    out_parts.resize(from_parts.len() - common, "..");
     for part in &target_parts[common..] {
         out_parts.push(part);
     }

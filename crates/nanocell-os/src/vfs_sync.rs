@@ -1793,12 +1793,14 @@ fn scan_host_dir_cached(
     (out, ro_dirs)
 }
 
+type HostDirScanResult = (BTreeMap<String, EntryMeta>, HashMap<String, Vec<u8>>, Vec<String>);
+
 fn scan_host_dir_for_sync_in(
     root: &Path,
     prev_snapshot: &BTreeMap<String, EntryMeta>,
     last_sync_wall: Option<SystemTime>,
     now: SystemTime,
-) -> (BTreeMap<String, EntryMeta>, HashMap<String, Vec<u8>>, Vec<String>) {
+) -> HostDirScanResult {
     let mut out = BTreeMap::new();
     let mut modified_bytes = HashMap::new();
     let mut ro_dirs = Vec::new();

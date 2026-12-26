@@ -146,7 +146,7 @@ impl KwSmpIrqTable {
     }
 
     /// Encode to an 80-byte little-endian buffer.
-    pub fn to_le_bytes(&self) -> [u8; 80] {
+    pub fn to_le_bytes(self) -> [u8; 80] {
         let mut raw = [0u8; 80];
         raw[0..4].copy_from_slice(&self.magic.to_le_bytes());
         raw[4..6].copy_from_slice(&self.version.to_le_bytes());
@@ -916,10 +916,10 @@ impl DeviceIrqRouter {
             let cpu = (start + off) % self.num_vcpus;
             let slot = &self.slots[cpu];
             let load = slot.irqs_routed.load(Ordering::Relaxed);
-            if slot.sleeping.load(Ordering::Acquire) {
-                if best_idle.is_none_or(|(_, best_load)| load < best_load) {
-                    best_idle = Some((cpu, load));
-                }
+            if slot.sleeping.load(Ordering::Acquire)
+                && best_idle.is_none_or(|(_, best_load)| load < best_load)
+            {
+                best_idle = Some((cpu, load));
             }
             if load < best_any.1 {
                 best_any = (cpu, load);

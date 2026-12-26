@@ -416,9 +416,15 @@ impl FnFragmentMeta {
         if reserved != 0 {
             bail!("kwemu.fn non-zero reserved field: 0x{reserved:04x}");
         }
-        let fn_entry_pc = u64::from_le_bytes(data[8..16].try_into().unwrap());
-        let entry_pc = u64::from_le_bytes(data[16..24].try_into().unwrap());
-        let insn_count = u32::from_le_bytes(data[24..28].try_into().unwrap());
+        let fn_entry_pc = u64::from_le_bytes(
+            <[u8; 8]>::try_from(&data[8..16]).context("kwemu.fn fn_entry_pc bytes")?,
+        );
+        let entry_pc = u64::from_le_bytes(
+            <[u8; 8]>::try_from(&data[16..24]).context("kwemu.fn entry_pc bytes")?,
+        );
+        let insn_count = u32::from_le_bytes(
+            <[u8; 4]>::try_from(&data[24..28]).context("kwemu.fn insn_count bytes")?,
+        );
         let n_members = u16::from_le_bytes([data[28], data[29]]) as usize;
         let n_internal_exits = u16::from_le_bytes([data[30], data[31]]) as usize;
 
@@ -440,14 +446,16 @@ impl FnFragmentMeta {
         let mut member_pcs = Vec::with_capacity(n_members);
         for _ in 0..n_members {
             member_pcs.push(u64::from_le_bytes(
-                data[cursor..cursor + 8].try_into().unwrap(),
+                <[u8; 8]>::try_from(&data[cursor..cursor + 8])
+                    .context("kwemu.fn member_pc bytes")?,
             ));
             cursor += 8;
         }
         let mut internal_exit_pcs = Vec::with_capacity(n_internal_exits);
         for _ in 0..n_internal_exits {
             internal_exit_pcs.push(u64::from_le_bytes(
-                data[cursor..cursor + 8].try_into().unwrap(),
+                <[u8; 8]>::try_from(&data[cursor..cursor + 8])
+                    .context("kwemu.fn internal_exit_pc bytes")?,
             ));
             cursor += 8;
         }
@@ -7718,21 +7726,25 @@ mod tests {
         assert_eq!(read_shared_u64(&shared_mem, 0), 4);
 
         // Also check `max_fragments_per_fn` and `max_merged_fn_bytes` enforcement.
-        let mut tight_opts = SuperLinkOptions::default();
-        tight_opts.merge_budget = SuperMergeBudget {
-            max_merged_fn_bytes: 1024 * 1024,
-            max_merged_fn_insns: 100_000,
-            max_fragments_per_fn: 3,
+        let tight_opts = SuperLinkOptions {
+            merge_budget: SuperMergeBudget {
+                max_merged_fn_bytes: 1024 * 1024,
+                max_merged_fn_insns: 100_000,
+                max_fragments_per_fn: 3,
+            },
+            ..Default::default()
         };
         let out_tight = link_super_module(&inputs, &tight_opts).unwrap();
         assert_eq!(out_tight.stats.fragments_reassembled, 3);
         assert_eq!(out_tight.stats.hot_cold_outlined_fns, 2);
 
-        let mut byte_opts = SuperLinkOptions::default();
-        byte_opts.merge_budget = SuperMergeBudget {
-            max_merged_fn_bytes: 1, // Forces every fragment over byte budget!
-            max_merged_fn_insns: 100_000,
-            max_fragments_per_fn: 32,
+        let byte_opts = SuperLinkOptions {
+            merge_budget: SuperMergeBudget {
+                max_merged_fn_bytes: 1, // Forces every fragment over byte budget!
+                max_merged_fn_insns: 100_000,
+                max_fragments_per_fn: 32,
+            },
+            ..Default::default()
         };
         let out_byte = link_super_module(&inputs, &byte_opts).unwrap();
         assert_eq!(out_byte.stats.functions_stitched, 0);

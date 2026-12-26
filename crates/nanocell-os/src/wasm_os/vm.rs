@@ -1131,24 +1131,24 @@ impl ElfBuildIdState {
                 let coord = global_memory_coordinator();
                 let pressure = coord.cached_level();
                 let profile = coord.profile();
-                if pressure >= PressureLevel::Soft || profile != MemProfile::Standard {
-                    if let Some(reg) = self.resolve_registry() {
-                        let budget = match (profile, pressure) {
-                            (_, p) if p >= PressureLevel::Soft => 0,
-                            (MemProfile::Tiny256, _) => 0,
-                            (MemProfile::Tight512, _) => 8 * 1024 * 1024,
-                            _ => 32 * 1024 * 1024,
-                        };
-                        let _ = reg.evict_unused_packs(budget);
-                    }
+                if (pressure >= PressureLevel::Soft || profile != MemProfile::Standard)
+                    && let Some(reg) = self.resolve_registry()
+                {
+                    let budget = match (profile, pressure) {
+                        (_, p) if p >= PressureLevel::Soft => 0,
+                        (MemProfile::Tiny256, _) => 0,
+                        (MemProfile::Tight512, _) => 8 * 1024 * 1024,
+                        _ => 32 * 1024 * 1024,
+                    };
+                    let _ = reg.evict_unused_packs(budget);
                 }
             }
             return;
         }
         self.unmap_events.fetch_add(1, Ordering::Relaxed);
         let req_end = ev.text_start.saturating_add(ev.text_len);
-        let mut invalidated: Vec<(Option<String>, Option<Arc<LoadedAotPack>>, u64, u64)> =
-            Vec::new();
+        type InvalidatedAotMapping = (Option<String>, Option<Arc<LoadedAotPack>>, u64, u64);
+        let mut invalidated: Vec<InvalidatedAotMapping> = Vec::new();
         {
             let mut map = lock_or_recover(&self.mappings);
             if let Some(entries) = map.get_mut(&ev.mm_pgd) {
@@ -3180,9 +3180,7 @@ fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
                 let entries = with_io_scratch(byte_len, |buf| {
                     data.vm.mem_read(range.start, buf);
                     let mut out = Vec::with_capacity(count);
-                    for chunk in buf.chunks_exact(hw_mmu::MmuBatchEntry::SIZE) {
-                        let arr: &[u8; hw_mmu::MmuBatchEntry::SIZE] =
-                            chunk.try_into().expect("chunk size matches MmuBatchEntry::SIZE");
+                    for arr in buf.as_chunks::<{ hw_mmu::MmuBatchEntry::SIZE }>().0 {
                         out.push(hw_mmu::MmuBatchEntry::from_le_bytes(arr));
                     }
                     out
@@ -3770,7 +3768,7 @@ fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
             } else {
                 Vec::new()
             };
-            for i in 0..n {
+            let read_sub = |i: usize| -> Sub {
                 let b = inp as usize + 48 * i;
                 let userdata = vm.mem_read_u64(b);
                 let mut t = [0u8; 1];
@@ -3793,16 +3791,20 @@ fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
                 } else {
                     0
                 };
-                let sub = Sub {
+                Sub {
                     userdata,
                     tag,
                     clock_or_fd,
                     deadline,
-                };
-                if n <= INLINE_SUBS {
-                    inline_subs[i] = sub;
-                } else {
-                    heap_subs.push(sub);
+                }
+            };
+            if n <= INLINE_SUBS {
+                for (i, slot) in inline_subs.iter_mut().take(n).enumerate() {
+                    *slot = read_sub(i);
+                }
+            } else {
+                for i in 0..n {
+                    heap_subs.push(read_sub(i));
                 }
             }
             let subs: &[Sub] = if n <= INLINE_SUBS {

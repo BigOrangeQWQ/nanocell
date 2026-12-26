@@ -2699,9 +2699,11 @@ impl Drop for SingleFlightLeaderGuard<'_> {
 /// (or `Arc<SuperJitPack>`) in O(1) via sharded `RwLock::read` + `Module::clone()` (~20 ns) with
 /// zero duplicate compilation, zero global mutex contention, and zero cold interpreter ramp-up.
 /// Concurrent cold misses on identical blocks across vCPUs coalesce via single-flight deduplication.
+type SingleFlightMap = HashMap<[u8; 32], (ThreadId, Arc<SingleFlightSlot>)>;
+
 pub(crate) struct SharedCrossVcpuJitIndex {
     shards: Box<[RwLock<CrossVcpuShard>]>,
-    single_flight: Mutex<HashMap<[u8; 32], (ThreadId, Arc<SingleFlightSlot>)>>,
+    single_flight: Mutex<SingleFlightMap>,
     pc_hits: AtomicU64,
     pc_misses: AtomicU64,
     hash_hits: AtomicU64,
@@ -5645,12 +5647,12 @@ fn instantiate_jit_module<T: 'static>(
     layout: JitImportLayout,
 ) -> Result<wasmtime::Func> {
     let ([e0, e1, e2], count) = build_jit_import_externs(memory, guest_va, table, layout)?;
-    let inst = match count {
-        0 => Instance::new(&mut store, module, &[])?,
-        1 => Instance::new(&mut store, module, &[e0.unwrap()])?,
-        2 => Instance::new(&mut store, module, &[e0.unwrap(), e1.unwrap()])?,
-        3 => Instance::new(&mut store, module, &[e0.unwrap(), e1.unwrap(), e2.unwrap()])?,
-        _ => unreachable!(),
+    let inst = match (count, e0, e1, e2) {
+        (0, _, _, _) => Instance::new(&mut store, module, &[])?,
+        (1, Some(a), _, _) => Instance::new(&mut store, module, &[a])?,
+        (2, Some(a), Some(b), _) => Instance::new(&mut store, module, &[a, b])?,
+        (3, Some(a), Some(b), Some(c)) => Instance::new(&mut store, module, &[a, b, c])?,
+        _ => unreachable!("build_jit_import_externs populates `count` externs"),
     };
     inst.get_func(&mut store, "f")
         .ok_or_else(|| format_err!("jit module exports no function 'f'"))
@@ -5665,15 +5667,14 @@ async fn instantiate_jit_module_async<T: Send + 'static>(
     layout: JitImportLayout,
 ) -> Result<wasmtime::Func> {
     let ([e0, e1, e2], count) = build_jit_import_externs(memory, guest_va, table, layout)?;
-    let inst = match count {
-        0 => Instance::new_async(&mut store, module, &[]).await?,
-        1 => Instance::new_async(&mut store, module, &[e0.unwrap()]).await?,
-        2 => Instance::new_async(&mut store, module, &[e0.unwrap(), e1.unwrap()]).await?,
-        3 => {
-            Instance::new_async(&mut store, module, &[e0.unwrap(), e1.unwrap(), e2.unwrap()])
-                .await?
+    let inst = match (count, e0, e1, e2) {
+        (0, _, _, _) => Instance::new_async(&mut store, module, &[]).await?,
+        (1, Some(a), _, _) => Instance::new_async(&mut store, module, &[a]).await?,
+        (2, Some(a), Some(b), _) => Instance::new_async(&mut store, module, &[a, b]).await?,
+        (3, Some(a), Some(b), Some(c)) => {
+            Instance::new_async(&mut store, module, &[a, b, c]).await?
         }
-        _ => unreachable!(),
+        _ => unreachable!("build_jit_import_externs populates `count` externs"),
     };
     inst.get_func(&mut store, "f")
         .ok_or_else(|| format_err!("jit module exports no function 'f'"))
@@ -8395,8 +8396,8 @@ mod tests {
         let blocks_arc = Arc::new(blocks);
         let mut handles = Vec::with_capacity(PEER_VCPUS);
         let t_peers = Instant::now();
-        for peer_idx in 1..=PEER_VCPUS {
-            let vcpu = Arc::clone(&vcpus[peer_idx]);
+        for vcpu_ref in &vcpus[1..=PEER_VCPUS] {
+            let vcpu = Arc::clone(vcpu_ref);
             let engine = engine.clone();
             let memory = memory.clone();
             let budget = Arc::clone(&budget);
@@ -8981,7 +8982,7 @@ mod tests {
 
         // 1. Verify strict `Tiny256 = 16 MiB` and `Tight512 = 32 MiB` LRU caps & Soft pressure eviction.
         let (engine, memory) = new_shared_test_jit_env();
-        let sample_mod = Module::new(&engine, &build_const_jit_wasm(777, false)).unwrap();
+        let sample_mod = Module::new(&engine, build_const_jit_wasm(777, false)).unwrap();
 
         let mut local_cache = GlobalJitModuleCache::default();
         assert_eq!(local_cache.set_budget_for_tier(ContainerMemoryTier::Tiny256), 0);

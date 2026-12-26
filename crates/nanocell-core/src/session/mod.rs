@@ -448,6 +448,8 @@ struct ActiveExecEntry {
 }
 
 /// An isolated sandbox workspace belonging to a single conversation/agent session.
+type OsExtraMountsCache = Option<(i64, u64, Vec<(String, String)>)>;
+
 pub struct NanocellSession {
     executor: Arc<CoreExecutor>,
     tokio_handle: tokio::runtime::Handle,
@@ -469,7 +471,7 @@ pub struct NanocellSession {
     network_policy: RwLock<Arc<NetworkPolicy>>,
     os_manager: Option<Arc<SessionOsManager>>,
     /// Cached result of `collect_os_extra_mounts_locked`, keyed by `(mount_root_rev, mount_table_version)`.
-    os_extra_mounts_cache: Mutex<Option<(i64, u64, Vec<(String, String)>)>>,
+    os_extra_mounts_cache: Mutex<OsExtraMountsCache>,
     ptc_registry: Arc<PtcRegistry>,
     wit_ptc_registry: Arc<WitPtcRegistry>,
     staged_registry: Arc<StagedToolRegistry>,

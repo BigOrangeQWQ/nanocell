@@ -20,6 +20,7 @@
 //!    - [`MemProfile::Tiny256`] (`<= 320 MiB`)
 //!    - [`MemProfile::Tight512`] (`<= 640 MiB`)
 //!    - [`MemProfile::Standard`] (`> 640 MiB`)
+//!
 //!    returning exact recommended cache, pool, `kwemu` block-pool, and low-memory AOT knobs.
 //! 3. **4-Stage Prioritized Shedding Coordinator ([`MemoryPressureCoordinator`])**:
 //!    - [`PressureLevel::Normal`] (`< 70%`), [`PressureLevel::Soft`] (`>= 70%`),

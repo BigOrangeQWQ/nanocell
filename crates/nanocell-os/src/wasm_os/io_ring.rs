@@ -1816,6 +1816,7 @@ impl<'a> SharedMemIoRing<'a> {
     /// `kw_irq_words[cpu]`.
     ///
     /// Returns `(report, Some(target_vcpu))` if an IRQ was raised, or `(report, None)` if suppressed.
+    #[allow(clippy::too_many_arguments)]
     pub fn drain_batch_and_route_irq(
         &self,
         ring_id: u32,

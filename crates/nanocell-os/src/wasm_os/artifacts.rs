@@ -1184,17 +1184,19 @@ fn unpack_compressed_erofs_to_cache(
                     .stdout
                     .take()
                     .ok_or_else(|| format_err!("zstd stdout pipe unavailable"))?;
-                let copy_res = stream_copy_verified_erofs(&mut stdout, &mut out, limit, src);
-                if copy_res.is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(copy_res.unwrap_err());
-                }
+                let written = match stream_copy_verified_erofs(&mut stdout, &mut out, limit, src) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(err);
+                    }
+                };
                 let status = child.wait()?;
                 if !status.success() {
                     bail!("zstd failed to decompress {} (status {status})", src.display());
                 }
-                copy_res?
+                written
             }
         };
 
@@ -2955,13 +2957,15 @@ pub(crate) fn guest_jit_aot_engine(for_whole_elf_aot: bool) -> Result<Engine> {
     } else {
         &JIT_ENGINE
     };
-    slot.get_or_init(|| {
+    match slot.get_or_init(|| {
         let cfg = guest_jit_aot_config(for_whole_elf_aot);
         Engine::new(&cfg).map_err(|e| e.to_string())
-    })
-    .as_ref()
-    .map(Engine::clone)
-    .map_err(|e| format_err!("failed to initialize guest_jit_aot_engine({for_whole_elf_aot}): {e}"))
+    }) {
+        Ok(engine) => Ok(engine.clone()),
+        Err(e) => Err(format_err!(
+            "failed to initialize guest_jit_aot_engine({for_whole_elf_aot}): {e}"
+        )),
+    }
 }
 
 // ==================== Custom Reclaimable Host StackCreator ====================
@@ -3149,7 +3153,7 @@ impl RawMmapHostStack {
             }
         }
         #[cfg(target_os = "linux")]
-        let _ = zeroed;
+        let _ = (zeroed, stack_base);
         Ok(())
     }
 
@@ -3960,7 +3964,7 @@ mod tests {
         assert!(KWBOX_9P_MOUNT_OPTS_512K.contains("msize=524288"));
 
         assert_eq!(KWBOX_9P_MOUNT_OPTS_LOOSE.len(), 115);
-        assert!(KWBOX_9P_MOUNT_OPTS_LOOSE.len() <= KWBOX_9P_MOUNT_OPTS_ORIG.len() - 1);
+        assert!(KWBOX_9P_MOUNT_OPTS_LOOSE.len() < KWBOX_9P_MOUNT_OPTS_ORIG.len());
         assert!(KWBOX_9P_MOUNT_OPTS_LOOSE.contains("cache=loose,negtimeout=5000"));
         assert!(KWBOX_9P_MOUNT_OPTS_LOOSE.contains("msize=524288"));
         assert!(!KWBOX_9P_MOUNT_OPTS_LOOSE.contains("metatimeout="));
@@ -5405,7 +5409,7 @@ mod tests {
         let mut b_cond = 0usize;
         let mut csel = 0usize;
         let mut udf = 0usize;
-        for chunk in code.chunks_exact(4) {
+        for chunk in code.as_chunks::<4>().0 {
             let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             if (insn & 0xFFFF_0000) == 0x0000_0000 {
                 udf += 1;
@@ -5867,7 +5871,9 @@ mod tests {
                 .expect("aot sum_loop");
 
             let count_aarch64_bl = |code: &[u8]| -> usize {
-                code.chunks_exact(4)
+                code.as_chunks::<4>()
+                    .0
+                    .iter()
                     .filter(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]) & 0xFC00_0000) == 0x9400_0000)
                     .count()
             };
@@ -6079,7 +6085,7 @@ mod tests {
                 for round in 1..=2 {
                     let mut futs = Vec::new();
                     for slot in 0..3 {
-                        let off = (slot * 4) as i32;
+                        let off = slot * 4;
                         let eng = engine.clone();
                         let pre = inst_pre.clone();
                         futs.push(async move {

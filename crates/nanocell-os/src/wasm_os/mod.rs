@@ -1338,12 +1338,13 @@ impl WasmOsSandbox {
 
         // Fast path: restore a VFS-independent warm-boot snapshot via `kw_resume` (~10–20 ms),
         // then attach this session's 9P2000.L mounts + activate host swap in a single `kwtty` call.
-        let mut restored_vm_and_shell: Option<(
+        type RestoredVmAndShell = (
             Arc<VmInstance>,
             Arc<swap_disk::HostSwapDisk>,
             String,
             BTreeMap<String, String>,
-        )> = None;
+        );
+        let mut restored_vm_and_shell: Option<RestoredVmAndShell> = None;
         if let Some(snap) = cached_snap {
             let cow_backing = cached_layered_raw_path
                 .as_deref()
@@ -3617,7 +3618,7 @@ mod tests {
 
         let stats_end = pool.stats();
         assert!(
-            stats_end.reused_dispatches >= stats_mid.reused_dispatches + 1,
+            stats_end.reused_dispatches > stats_mid.reused_dispatches,
             "expected global_vcpu_pool reused_dispatches to increase across VM boots: start={stats_start:?} mid={stats_mid:?} end={stats_end:?}"
         );
         assert_eq!(

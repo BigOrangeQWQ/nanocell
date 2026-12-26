@@ -3122,7 +3122,7 @@ mod tests {
     #[test]
     fn strictest_subpage_4k_precision_on_16k_and_64k_hosts() {
         for &gran in &[16384u64, 65536u64] {
-            let sub_count = (gran / GUEST_PAGE_SIZE) as u64;
+            let sub_count = gran / GUEST_PAGE_SIZE;
             let mut hw = MockHwMmu::new(gran, 32);
             let mut cache = AsidMmuCache::with_default_slots(gran, SwitchMode::LazyDemand);
 

@@ -4252,6 +4252,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_tcp_eth_frame(
         src_ip: u32,
         sport: u16,
@@ -4417,7 +4418,7 @@ mod tests {
         // Track 64 UDP DNS queries (paced up to MAX_DNS_JOBS concurrent in flight).
         let mut dns_sent = 0usize;
         let mut dns_in_flight = 0usize;
-        let mut dns_done = vec![false; N_DNS];
+        let mut dns_done = [false; N_DNS];
         let mut dns_completed = 0usize;
         let mut tcp_completed = 0usize;
 
