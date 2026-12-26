@@ -4090,8 +4090,13 @@ mod tests {
             .expect("initial precompile");
         let cwasm_path = pack.cwasm_path().to_path_buf();
         let wasm_path = reg.wasm_path_for(build_id);
+        // Drop all live `Module` handles before replacing `.cwasm` on disk so Linux never
+        // receives SIGBUS when unmapping/deregistering an mmap'd file truncated in place.
+        drop(pack);
+        drop(reg);
 
         // Case A: Corrupt `.kw-aot.cwasm` bytes on disk with valid sibling `.wasm` present -> self-heals!
+        let _ = fs::remove_file(&cwasm_path);
         fs::write(&cwasm_path, b"CORRUPTED_CWASM_GARBAGE_BYTES").unwrap();
 
         let reg_heal = BuildIdAotRegistry::new(dir.path());
@@ -4118,8 +4123,13 @@ mod tests {
                 .unwrap(),
             123
         );
+        drop(inst);
+        drop(store);
+        drop(healed);
+        drop(reg_heal);
 
         // Case B: Corrupt `.kw-aot.cwasm` AND remove sibling `.wasm` -> cleanly evicts, returns None!
+        let _ = fs::remove_file(&cwasm_path);
         fs::write(&cwasm_path, b"TRUNCATED").unwrap();
         fs::remove_file(&wasm_path).unwrap();
 
