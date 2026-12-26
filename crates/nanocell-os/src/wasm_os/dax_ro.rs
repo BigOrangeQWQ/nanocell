@@ -63,7 +63,7 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Default DAX virtual aperture size (`16 MiB`), tuned for `256 MiB` low-RAM containers.
 pub const DEFAULT_APERTURE_BYTES: usize = 16 * 1024 * 1024;
@@ -101,14 +101,7 @@ const ERRNO_ENOSPC: i32 = -28;
 const ERRNO_ERANGE: i32 = -34;
 const ERRNO_EOPNOTSUPP: i32 = -95;
 
-// ---------------------------------------------------------------------------
-// Panic-free lock recovery helper (self-contained)
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
+use crate::wasm_os::sync_util::lock_or_recover;
 
 #[inline]
 fn align_up_usize(val: usize, align: usize) -> Option<usize> {
