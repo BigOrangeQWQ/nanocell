@@ -42,14 +42,17 @@ use crate::wasm_os::mem_pressure::{
 };
 use crate::wasm_os::sync_util::{fill_random_best_effort, lock_or_recover};
 
-/// Pinned upstream `unkernel` release verified with Nanocell's pure-Rust host ABI.
+/// Pinned `@nanocell/unkernel` release verified with Nanocell's pure-Rust host ABI.
+/// Update `DEFAULT_UNKERNEL_VERSION` and `DEFAULT_BUNDLE_SHA256` after cutting the
+/// first `nanocell-labs/unkernel` release tag.
 pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261211-8c60aa6";
 
 /// Verified SHA-256 digest of `unkernel.wasm` for [`DEFAULT_UNKERNEL_VERSION`].
 pub const DEFAULT_BUNDLE_SHA256: &str =
     "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b";
 
-const RELEASE_REPO: &str = "pithings/unkernel";
+const RELEASE_REPO: &str = "nanocell-labs/unkernel";
+const NPM_PACKAGE: &str = "@nanocell/unkernel";
 const MAX_BUNDLE_BYTES: u64 = 256 << 20;
 const MAX_CWASM_BYTES: u64 = 512 << 20;
 const MAX_DISTRO_BYTES: u64 = 4 << 30;
@@ -619,8 +622,9 @@ fn bundle_urls(version: &str, base_override: Option<&str>) -> Vec<String> {
         return vec![format!("{base}/v{version}/unkernel.wasm")];
     }
     vec![
-        format!("https://cdn.jsdelivr.net/npm/unkernel@{version}/dist/unkernel.wasm"),
-        format!("https://unpkg.com/unkernel@{version}/dist/unkernel.wasm"),
+        format!("https://cdn.jsdelivr.net/npm/{NPM_PACKAGE}@{version}/dist/unkernel.wasm"),
+        format!("https://unpkg.com/{NPM_PACKAGE}@{version}/dist/unkernel.wasm"),
+        format!("https://github.com/{RELEASE_REPO}/releases/download/v{version}/unkernel.wasm"),
     ]
 }
 
@@ -3936,6 +3940,19 @@ mod tests {
     fn distro_index_cache_path_keys_mirrors_separately_from_default() {
         let dir = Path::new("/tmp/nc-cache/v0.3.0");
         let default_base = distro_base_url("0.3.0", None);
+        assert_eq!(
+            default_base,
+            "https://github.com/nanocell-labs/unkernel/releases/download/v0.3.0/"
+        );
+        let urls = bundle_urls("0.3.0", None);
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.jsdelivr.net/npm/@nanocell/unkernel@0.3.0/dist/unkernel.wasm",
+                "https://unpkg.com/@nanocell/unkernel@0.3.0/dist/unkernel.wasm",
+                "https://github.com/nanocell-labs/unkernel/releases/download/v0.3.0/unkernel.wasm",
+            ]
+        );
         assert_eq!(
             distro_index_cache_path(dir, &default_base, None),
             dir.join("distros.json")

@@ -13,7 +13,7 @@ import {
   type KwsparseImage,
   type OverlayStore,
   type StoreIndex,
-} from 'unkernel';
+} from '@nanocell/unkernel';
 import {
   acquireDiskLock,
   wrapIdempotentDiskClose,

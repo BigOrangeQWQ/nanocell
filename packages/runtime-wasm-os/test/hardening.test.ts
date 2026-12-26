@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MountVfs, OverlayVfs, SqliteVfs } from '@nanocell/vfs';
 import { HostAbortedError, HostTimeoutError, createWasiHost } from '@nanocell/wasi-host';
-import { FsError, PtyError, bundledBoot, bundledKernelUrl, loadKernelModule } from 'unkernel';
+import { FsError, PtyError, bundledBoot, bundledKernelUrl, loadKernelModule } from '@nanocell/unkernel';
 import {
   DiskLockedError,
   NanocellUnkernelFs,

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { SqliteVfs } from '@nanocell/vfs';
 import { HostTimeoutError, MemoryAuditLog, createWasiHost } from '@nanocell/wasi-host';
-import { FsError } from 'unkernel';
+import { FsError } from '@nanocell/unkernel';
 import { NanocellUnkernelFs, WasmOsRuntime } from '../src/index.js';
 
 const supportsOs =

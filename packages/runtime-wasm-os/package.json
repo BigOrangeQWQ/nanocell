@@ -20,7 +20,7 @@
   "dependencies": {
     "@nanocell/vfs": "workspace:*",
     "@nanocell/wasi-host": "workspace:*",
-    "unkernel": "^0.3.0-261211-8c60aa6"
+    "@nanocell/unkernel": "^0.3.0-261211-8c60aa6"
   },
   "engines": {
     "node": ">=24.0.0"

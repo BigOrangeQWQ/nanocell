@@ -12,7 +12,7 @@ import {
   createKernel,
   loadKernelModule,
   readKwsparse,
-} from 'unkernel';
+} from '@nanocell/unkernel';
 import {
   COMPACT_DISK_BLOCK_SIZE,
   SqliteCowDisk,

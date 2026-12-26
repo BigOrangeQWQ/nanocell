@@ -19,7 +19,7 @@ import {
   type Mount,
   type MountsOption,
   type Subprocess,
-} from 'unkernel';
+} from '@nanocell/unkernel';
 import { isSubpathOrEqual, normalizePath, type Vfs } from '@nanocell/vfs';
 import {
   HostAbortedError,

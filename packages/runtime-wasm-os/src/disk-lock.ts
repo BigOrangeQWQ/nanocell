@@ -1,7 +1,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import type { BlockDevice } from 'unkernel';
+import type { BlockDevice } from '@nanocell/unkernel';
 
 export class DiskLockedError extends Error {
   readonly diskPath: string;

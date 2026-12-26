@@ -1,7 +1,7 @@
 import * as dgram from 'node:dgram';
 import * as dns from 'node:dns';
 import * as net from 'node:net';
-import type { NetBackend, NetConnection, NetConnectionEvents } from 'unkernel';
+import type { NetBackend, NetConnection, NetConnectionEvents } from '@nanocell/unkernel';
 
 const DEFAULT_MAX_TCP_CONNECTIONS = 64;
 const DEFAULT_MAX_UDP_SOCKETS = 32;

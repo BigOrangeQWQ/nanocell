@@ -7,7 +7,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as tls from 'node:tls';
 import { createRequire } from 'node:module';
-import { DistroFetchError, RELEASE_REPO, type FetchDistroProgress } from 'unkernel';
+import { DistroFetchError, RELEASE_REPO, type FetchDistroProgress } from '@nanocell/unkernel';
 import { acquireDiskLock } from './disk-lock.js';
 
 const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
@@ -48,7 +48,7 @@ const inProcessDownloads = new Map<string, Promise<string>>();
 
 function getUnkernelVersion(): string {
   const req = createRequire(import.meta.url);
-  const pkg = req('unkernel/package.json') as { version?: string };
+  const pkg = req('@nanocell/unkernel/package.json') as { version?: string };
   if (typeof pkg.version !== 'string' || !pkg.version) {
     throw new DistroFetchError('Could not determine installed unkernel package version');
   }

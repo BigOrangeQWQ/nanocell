@@ -19,7 +19,7 @@ import {
   type FsOpenFlags,
   type FsSetAttr,
   type FsStatFs,
-} from 'unkernel';
+} from '@nanocell/unkernel';
 
 /** Hash a mount prefix string into a stable non-zero 24-bit device id so QIDs never collide across mounts. */
 function hashMountDev(prefix: string): number {
