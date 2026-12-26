@@ -210,9 +210,22 @@ pub(crate) struct KwElfNotifyEvent {
 
 impl KwElfNotifyEvent {
     pub(crate) fn decode(raw: &[u8; KW_ELF_NOTIFY_EVENT_SIZE]) -> Result<Self, i32> {
-        let u16_at = |off: usize| u16::from_le_bytes(raw[off..off + 2].try_into().unwrap());
-        let u32_at = |off: usize| u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-        let u64_at = |off: usize| u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+        let u16_at = |off: usize| u16::from_le_bytes([raw[off], raw[off + 1]]);
+        let u32_at = |off: usize| {
+            u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+        };
+        let u64_at = |off: usize| {
+            u64::from_le_bytes([
+                raw[off],
+                raw[off + 1],
+                raw[off + 2],
+                raw[off + 3],
+                raw[off + 4],
+                raw[off + 5],
+                raw[off + 6],
+                raw[off + 7],
+            ])
+        };
 
         let magic = u32_at(0);
         let version = u32_at(4);
@@ -457,9 +470,24 @@ struct KwaccelDesc {
 
 impl KwaccelDesc {
     fn decode(raw: &[u8; KWACCEL_DESC_SIZE]) -> Self {
-        let u32_at = |off: usize| u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-        let i32_at = |off: usize| i32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-        let u64_at = |off: usize| u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+        let u32_at = |off: usize| {
+            u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+        };
+        let i32_at = |off: usize| {
+            i32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+        };
+        let u64_at = |off: usize| {
+            u64::from_le_bytes([
+                raw[off],
+                raw[off + 1],
+                raw[off + 2],
+                raw[off + 3],
+                raw[off + 4],
+                raw[off + 5],
+                raw[off + 6],
+                raw[off + 7],
+            ])
+        };
         Self {
             abi_version: u32_at(0),
             opcode: u32_at(4),
@@ -486,6 +514,7 @@ impl KwaccelDesc {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum SgList {
     Inline([Range<usize>; INLINE_SG_CAP], usize),
     Heap(Vec<Range<usize>>),
@@ -542,9 +571,11 @@ fn read_sg_list<M: GuestMem>(
         let mut arr: [Range<usize>; INLINE_SG_CAP] = std::array::from_fn(|_| 0..0);
         for (i, slot) in arr.iter_mut().take(count).enumerate() {
             mem.mem_read(table_range.start + i * KWACCEL_SG_SIZE, &mut raw);
-            let seg_addr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-            let seg_len = u32::from_le_bytes(raw[8..12].try_into().unwrap());
-            let seg_flags = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+            let seg_addr = u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            let seg_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+            let seg_flags = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
             if seg_flags != 0 {
                 return Err(-EINVAL);
             }
@@ -564,9 +595,11 @@ fn read_sg_list<M: GuestMem>(
     let mut vec = Vec::with_capacity(count);
     for i in 0..count {
         mem.mem_read(table_range.start + i * KWACCEL_SG_SIZE, &mut raw);
-        let seg_addr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-        let seg_len = u32::from_le_bytes(raw[8..12].try_into().unwrap());
-        let seg_flags = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+        let seg_addr = u64::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        let seg_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let seg_flags = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
         if seg_flags != 0 {
             return Err(-EINVAL);
         }
@@ -741,8 +774,8 @@ impl AccelHost {
             let id = tbl.next_id;
             tbl.next_id = if id == u16::MAX { 1 } else { id + 1 };
             let handle = tag | u32::from(id);
-            if !tbl.entries.contains_key(&handle) {
-                tbl.entries.insert(handle, state);
+            if let std::collections::hash_map::Entry::Vacant(e) = tbl.entries.entry(handle) {
+                e.insert(state);
                 if is_comp {
                     tbl.comp_count += 1;
                 }
@@ -2942,10 +2975,10 @@ mod lz4_codec {
                 }
             }
 
-            if ip.checked_add(lit_len).map_or(true, |e| e > src.len()) {
+            if ip.checked_add(lit_len).is_none_or(|e| e > src.len()) {
                 return Err(-EBADMSG);
             }
-            if op.checked_add(lit_len).map_or(true, |e| e > dst.len()) {
+            if op.checked_add(lit_len).is_none_or(|e| e > dst.len()) {
                 return Err(-ENOSPC);
             }
             dst[op..op + lit_len].copy_from_slice(&src[ip..ip + lit_len]);
@@ -2980,7 +3013,7 @@ mod lz4_codec {
                 }
             }
 
-            if op.checked_add(match_len).map_or(true, |e| e > dst.len()) {
+            if op.checked_add(match_len).is_none_or(|e| e > dst.len()) {
                 return Err(-ENOSPC);
             }
 
@@ -3004,11 +3037,9 @@ mod lz4_codec {
                 op += take_dict;
                 let rem = match_len - take_dict;
                 if rem > 0 {
-                    let mut mpos = 0usize;
-                    for _ in 0..rem {
+                    for mpos in 0..rem {
                         dst[op] = dst[mpos];
                         op += 1;
-                        mpos += 1;
                     }
                 }
             }
@@ -3066,15 +3097,15 @@ mod lz4_codec {
                 pos += take;
                 if self.buf_len == 16 {
                     let b = self.buf;
-                    for i in 0..4 {
-                        self.v[i] = xxh32_round(self.v[i], read_u32_le(&b, i * 4));
+                    for (i, v) in self.v.iter_mut().enumerate() {
+                        *v = xxh32_round(*v, read_u32_le(&b, i * 4));
                     }
                     self.buf_len = 0;
                 }
             }
             while pos + 16 <= data.len() {
-                for i in 0..4 {
-                    self.v[i] = xxh32_round(self.v[i], read_u32_le(data, pos + i * 4));
+                for (i, v) in self.v.iter_mut().enumerate() {
+                    *v = xxh32_round(*v, read_u32_le(data, pos + i * 4));
                 }
                 pos += 16;
             }
@@ -3932,15 +3963,15 @@ mod zstd_codec {
                     pos += take;
                     if self.buf_len == 32 {
                         let b = self.buf;
-                        for i in 0..4 {
-                            self.v[i] = xxh64_round(self.v[i], read_u64_le(&b, i * 8));
+                        for (i, v) in self.v.iter_mut().enumerate() {
+                            *v = xxh64_round(*v, read_u64_le(&b, i * 8));
                         }
                         self.buf_len = 0;
                     }
                 }
                 while pos + 32 <= data.len() {
-                    for i in 0..4 {
-                        self.v[i] = xxh64_round(self.v[i], read_u64_le(data, pos + i * 8));
+                    for (i, v) in self.v.iter_mut().enumerate() {
+                        *v = xxh64_round(*v, read_u64_le(data, pos + i * 8));
                     }
                     pos += 32;
                 }
@@ -4007,10 +4038,9 @@ mod zstd_codec {
 
         impl<'a> RevBitReader<'a> {
             fn new(data: &'a [u8]) -> Result<Self, i32> {
-                if data.is_empty() {
+                let Some(&last) = data.last() else {
                     return Err(-EBADMSG);
-                }
-                let last = *data.last().unwrap();
+                };
                 if last == 0 {
                     return Err(-EBADMSG);
                 }
@@ -4068,8 +4098,8 @@ mod zstd_codec {
                     let avail_bits = self.bits_left;
                     let mut val = 0u64;
                     let avail = self.data.len().min(8);
-                    for i in 0..avail {
-                        val |= u64::from(self.data[i]) << (i * 8);
+                    for (i, &b) in self.data.iter().take(avail).enumerate() {
+                        val |= u64::from(b) << (i * 8);
                     }
                     let mask = (1u64 << avail_bits) - 1;
                     ((val & mask) << (n - avail_bits)) as u32
@@ -4293,7 +4323,7 @@ mod zstd_codec {
                 if remaining != 1 {
                     return Err(-EBADMSG);
                 }
-                let bytes_used = (bit_pos + 7) / 8;
+                let bytes_used = bit_pos.div_ceil(8);
                 let table = Self::build(&norm, accuracy_log)?;
                 Ok((table, bytes_used))
             }
@@ -4343,11 +4373,10 @@ mod zstd_codec {
                 }
                 let header_byte = src[0];
                 let mut weights = Vec::with_capacity(256);
-                let bytes_used;
 
-                if header_byte >= 128 {
+                let bytes_used = if header_byte >= 128 {
                     let num_syms = usize::from(header_byte - 127);
-                    let need = 1 + (num_syms + 1) / 2;
+                    let need = 1 + num_syms.div_ceil(2);
                     if src.len() < need {
                         return Err(-EBADMSG);
                     }
@@ -4356,7 +4385,7 @@ mod zstd_codec {
                         let w = if i % 2 == 0 { b >> 4 } else { b & 0x0F };
                         weights.push(w);
                     }
-                    bytes_used = need;
+                    need
                 } else {
                     let comp_size = usize::from(header_byte);
                     if comp_size == 0 || src.len() < 1 + comp_size {
@@ -4395,8 +4424,8 @@ mod zstd_codec {
                         let b2 = br.read_bits(usize::from(e2.num_bits))? as usize;
                         s2 = usize::from(e2.baseline) + b2;
                     }
-                    bytes_used = 1 + comp_size;
-                }
+                    1 + comp_size
+                };
 
                 // Compute last weight so sum of 2^(w-1) is exact power of 2
                 let mut weight_sum: u32 = 0;
@@ -4744,7 +4773,7 @@ mod zstd_codec {
 
         impl ZstdCompStream {
             pub(in super::super) fn new(level_param: i32) -> Result<Self, i32> {
-                if level_param < -7 || level_param > 19 {
+                if !(-7..=19).contains(&level_param) {
                     return Err(-EINVAL);
                 }
                 let ll_fse = FseTable::build(&PREDEF_LL_NORM, 6)?;
@@ -5142,7 +5171,7 @@ mod zstd_codec {
                                 return Err(-EBADMSG);
                             }
                             let s4 = lit_end - (pos + s1 + s2 + s3);
-                            let chunk = (regen_size + 3) / 4;
+                            let chunk = regen_size.div_ceil(4);
                             let last_chunk = regen_size.checked_sub(chunk * 3).ok_or(-EBADMSG)?;
                             ht.decode_stream(&src[pos..pos + s1], &mut literals, chunk)?;
                             pos += s1;
@@ -5312,10 +5341,8 @@ mod zstd_codec {
                         match off_val {
                             1 => self.rep[0],
                             2 => {
-                                let o = self.rep[1];
-                                self.rep[1] = self.rep[0];
-                                self.rep[0] = o;
-                                o
+                                self.rep.swap(0, 1);
+                                self.rep[0]
                             }
                             3 => {
                                 let o = self.rep[2];
@@ -5329,10 +5356,8 @@ mod zstd_codec {
                     } else {
                         match off_val {
                             1 => {
-                                let o = self.rep[1];
-                                self.rep[1] = self.rep[0];
-                                self.rep[0] = o;
-                                o
+                                self.rep.swap(0, 1);
+                                self.rep[0]
                             }
                             2 => {
                                 let o = self.rep[2];
@@ -5367,11 +5392,9 @@ mod zstd_codec {
                     }
 
                     if offset <= out.len() {
-                        let mut mpos = out.len() - offset;
-                        for _ in 0..ml {
+                        for mpos in (out.len() - offset..).take(ml) {
                             let b = out[mpos];
                             out.push(b);
-                            mpos += 1;
                         }
                     } else {
                         let from_win = offset - out.len();
@@ -5379,11 +5402,9 @@ mod zstd_codec {
                         let take_win = from_win.min(ml);
                         out.extend_from_slice(&self.window[win_start..win_start + take_win]);
                         let rem = ml - take_win;
-                        let mut mpos = 0usize;
-                        for _ in 0..rem {
+                        for mpos in 0..rem {
                             let b = out[mpos];
                             out.push(b);
-                            mpos += 1;
                         }
                     }
                 }
@@ -5751,7 +5772,16 @@ mod asym_crypto {
 
         fn from_bytes(bytes: &[u8; 32]) -> Self {
             let load64 = |off: usize| -> u64 {
-                u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+                u64::from_le_bytes([
+                    bytes[off],
+                    bytes[off + 1],
+                    bytes[off + 2],
+                    bytes[off + 3],
+                    bytes[off + 4],
+                    bytes[off + 5],
+                    bytes[off + 6],
+                    bytes[off + 7],
+                ])
             };
             let h0 = load64(0) & MASK51;
             let h1 = (load64(6) >> 3) & MASK51;
@@ -6399,6 +6429,7 @@ mod tests {
         assert_eq!(host.execute(&mem, 0x100), -EBADF);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_aead_vector(
         seal_op: u32,
         open_op: u32,
@@ -7030,6 +7061,7 @@ mod tests {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stream_run_chunked(
         host: &AccelHost,
         init_op: u32,

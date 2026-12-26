@@ -579,8 +579,10 @@ pub(crate) fn resolve_ptc_exec_inputs(
 const NETWORK_POLICY_CACHE_CAP: usize = 16;
 const NETWORK_POLICY_CACHE_MAX_JSON_BYTES: usize = 16 * 1024;
 
-fn network_policy_cache() -> &'static RwLock<Vec<(String, Arc<NetworkPolicy>)>> {
-    static CACHE: OnceLock<RwLock<Vec<(String, Arc<NetworkPolicy>)>>> = OnceLock::new();
+type NetworkPolicyCache = RwLock<Vec<(String, Arc<NetworkPolicy>)>>;
+
+fn network_policy_cache() -> &'static NetworkPolicyCache {
+    static CACHE: OnceLock<NetworkPolicyCache> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(Vec::with_capacity(NETWORK_POLICY_CACHE_CAP)))
 }
 
@@ -614,13 +616,12 @@ pub(crate) fn parse_network_policy_json(
 
     if trimmed.len() <= NETWORK_POLICY_CACHE_MAX_JSON_BYTES
         && let Ok(mut guard) = network_policy_cache().write()
+        && !guard.iter().any(|(k, _)| k.as_str() == trimmed)
     {
-        if !guard.iter().any(|(k, _)| k.as_str() == trimmed) {
-            if guard.len() >= NETWORK_POLICY_CACHE_CAP {
-                guard.remove(0);
-            }
-            guard.push((trimmed.to_string(), Arc::clone(&arc)));
+        if guard.len() >= NETWORK_POLICY_CACHE_CAP {
+            guard.remove(0);
         }
+        guard.push((trimmed.to_string(), Arc::clone(&arc)));
     }
 
     Ok(Some(arc))

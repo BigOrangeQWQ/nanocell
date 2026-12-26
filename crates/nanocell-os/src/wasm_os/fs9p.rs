@@ -3133,7 +3133,7 @@ impl P9ConnSession {
                 }
                 let raw_fids = r.bytes(nfids * 4)?;
                 let mut clunked = 0u16;
-                for chunk in raw_fids.chunks_exact(4) {
+                for chunk in raw_fids.as_chunks::<4>().0 {
                     let fid = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     if let Some(mut f) = self.fids.remove(&fid) {
                         if Self::close_fid_handle(&mut f) {
@@ -7349,10 +7349,10 @@ mod tests {
         sess.handle(&exports, TREADDIR, &rd.buf[HDR_LEN..], &mut reply)
             .unwrap();
         let full_names = parse_readdir_names(&reply.buf[HDR_LEN..]);
-        assert!(full_names.contains(&".".to_string()));
-        assert!(full_names.contains(&"..".to_string()));
-        assert!(full_names.contains(&"f_00.txt".to_string()));
-        assert!(full_names.contains(&"f_24.txt".to_string()));
+        assert!(full_names.iter().any(|n| n == "."));
+        assert!(full_names.iter().any(|n| n == ".."));
+        assert!(full_names.iter().any(|n| n == "f_00.txt"));
+        assert!(full_names.iter().any(|n| n == "f_24.txt"));
 
         // Verify small-buffer paginated TREADDIR from pre-encoded wire snapshot yields identical names!
         let mut paged_names = Vec::new();
@@ -7629,7 +7629,7 @@ mod tests {
         // Verify byte-exact content of all 200 files on BOTH paths + profile RPC counts.
         server.reset_profile();
         let mut std_bytes = 0usize;
-        for (idx, chunk) in std_frames.chunks_exact(5).enumerate() {
+        for (idx, chunk) in std_frames.as_chunks::<5>().0.iter().enumerate() {
             for (step, frame) in chunk.iter().enumerate() {
                 out.clear();
                 assert!(matches!(handler.on_data(frame, &mut out), InlineAction::Continue));
@@ -8031,7 +8031,7 @@ mod tests {
         // Directory cache for /work/sub was invalidated so TREADDIR immediately sees new.txt.
         sess.handle(&exports, TREADDIR, &rd_sub.buf[HDR_LEN..], &mut reply)
             .unwrap();
-        assert!(parse_readdir_names(&reply.buf[HDR_LEN..]).contains(&"new.txt".to_string()));
+        assert!(parse_readdir_names(&reply.buf[HDR_LEN..]).iter().any(|n| n == "new.txt"));
 
         // 3. O_EXCL on existing file -> EEXIST (data untouched).
         assert_eq!(

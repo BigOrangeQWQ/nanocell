@@ -88,6 +88,7 @@ pub(crate) fn hw_mmu_enabled_by_env() -> bool {
 
 /// Per-VM `memory 0` (`env.memory`) aliasing backing shared by all vCPUs' `HwMmuAperture`s.
 pub(crate) struct Mem0Backing {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     base: usize,
     len: usize,
     page_size: u32,
@@ -1585,7 +1586,7 @@ mod os {
         }
         // SAFETY: `memfd_create` creates a private anonymous in-memory fd with CLOEXEC.
         let memfd = unsafe {
-            libc::memfd_create(b"nanocell-mem0\0".as_ptr().cast(), libc::MFD_CLOEXEC)
+            libc::memfd_create(c"nanocell-mem0".as_ptr(), libc::MFD_CLOEXEC)
         };
         if memfd < 0 {
             return None;

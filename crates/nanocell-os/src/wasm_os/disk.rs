@@ -1637,7 +1637,7 @@ impl SqliteCowDisk {
                     let mut upsert_batch = tx
                         .prepare_cached(SQLITE_UPSERT_BATCH_SQL)
                         .map_err(|e| io::Error::other(format!("sqlite prepare batch upsert: {e}")))?;
-                    for chunk in upserts.chunks_exact(SQLITE_UPSERT_BATCH_ROWS) {
+                    for chunk in upserts.as_chunks::<SQLITE_UPSERT_BATCH_ROWS>().0 {
                         for (slot, &(idx, slice)) in chunk.iter().enumerate() {
                             let param_base = slot * 2 + 1;
                             upsert_batch
@@ -4188,7 +4188,12 @@ mod tests {
 
         let disk = open_persistent_data_disk(&disk_path, &tpl).unwrap();
         let mut payload = vec![0u8; TOTAL_BYTES];
-        for (i, chunk) in payload.chunks_exact_mut(COMPACT_BLOCK_SIZE).enumerate() {
+        for (i, chunk) in payload
+            .as_chunks_mut::<COMPACT_BLOCK_SIZE>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             let tag = ((i as u64).wrapping_add(1)).to_le_bytes();
             chunk[..8].copy_from_slice(&tag);
             chunk[COMPACT_BLOCK_SIZE - 8..].copy_from_slice(&tag);
@@ -4201,12 +4206,12 @@ mod tests {
         let mut last_flush_ms = 0.0f64;
         for round in 0..3u8 {
             if round > 0 {
-                for chunk in payload.chunks_exact_mut(COMPACT_BLOCK_SIZE) {
+                for chunk in payload.as_chunks_mut::<COMPACT_BLOCK_SIZE>().0 {
                     chunk[16] = round;
                 }
             }
             let t0 = Instant::now();
-            for (ci, chunk) in payload.chunks_exact(CHUNK_BYTES).enumerate() {
+            for (ci, chunk) in payload.as_chunks::<CHUNK_BYTES>().0.iter().enumerate() {
                 disk.write_at((ci * CHUNK_BYTES) as u64, chunk).unwrap();
             }
             let write_ms = t0.elapsed().as_secs_f64() * 1000.0;

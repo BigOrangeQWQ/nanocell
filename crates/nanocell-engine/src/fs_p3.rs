@@ -554,15 +554,17 @@ fn with_resolved_pair_ref<U, R>(
         } else {
             None
         };
-        let t1 = match len1 {
+        let t1 = match (len1, owned1.as_deref()) {
             // SAFETY: `base` and `path1` are valid UTF-8 and `'/'` is ASCII.
-            Some(n) => unsafe { std::str::from_utf8_unchecked(&buf1[..n]) },
-            None => owned1.as_deref().unwrap(),
+            (Some(n), _) => unsafe { std::str::from_utf8_unchecked(&buf1[..n]) },
+            (None, Some(s)) => s,
+            (None, None) => unreachable!("owned1 is populated whenever len1 is None"),
         };
-        let t2 = match len2 {
+        let t2 = match (len2, owned2.as_deref()) {
             // SAFETY: `base` and `path2` are valid UTF-8 and `'/'` is ASCII.
-            Some(n) => unsafe { std::str::from_utf8_unchecked(&buf2[..n]) },
-            None => owned2.as_deref().unwrap(),
+            (Some(n), _) => unsafe { std::str::from_utf8_unchecked(&buf2[..n]) },
+            (None, Some(s)) => s,
+            (None, None) => unreachable!("owned2 is populated whenever len2 is None"),
         };
         f(&mut view, t1, t2)
     })

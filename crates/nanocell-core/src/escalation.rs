@@ -37,8 +37,16 @@ fn find_next_ascii_letter_ci(bytes: &[u8], start: usize, lower_byte: u8) -> Opti
     let needle_mask = u64::from_ne_bytes([lower_byte; 8]);
 
     while i + 8 <= len {
-        // SAFETY: `i + 8 <= len` guarantees 8 readable bytes.
-        let chunk: [u8; 8] = bytes[i..i + 8].try_into().unwrap();
+        let chunk = [
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ];
         let word = u64::from_ne_bytes(chunk);
         // For `lower_byte` in `b'a'..=b'z'`, `(b | 0x20) == lower_byte` holds iff
         // `b == lower_byte || b == lower_byte - 0x20`.

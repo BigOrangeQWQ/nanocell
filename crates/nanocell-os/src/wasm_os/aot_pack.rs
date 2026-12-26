@@ -26,8 +26,6 @@
 //! - LRU cold-pack eviction (`evict_unused_packs(budget_bytes)`) integrated with
 //!   [`crate::wasm_os::mem_pressure::MemoryPressureCoordinator`] (`STAGE_HOST_CACHES`).
 
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs;

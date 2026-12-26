@@ -187,7 +187,7 @@ fn file_write_all_at(file: &File, src: &[u8], off: u64) -> io::Result<()> {
 }
 
 fn write_zero_bytes_at(file: &File, mut off: u64, mut len: u64) -> io::Result<()> {
-    const CHUNK: [u8; 65_536] = [0u8; 65_536];
+    static CHUNK: [u8; 65_536] = [0u8; 65_536];
     while len > 0 {
         let take = len.min(CHUNK.len() as u64) as usize;
         file_write_all_at(file, &CHUNK[..take], off)?;
