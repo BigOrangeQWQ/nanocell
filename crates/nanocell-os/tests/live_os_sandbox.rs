@@ -85,6 +85,7 @@ fn build_wasm_sandbox(
             artifact_base_url: None,
             offline: true,
             network: false,
+            ..WasmOsConfig::default()
         },
         mount_path: mount_path.to_string(),
         vfs_base_prefix: vfs_base_prefix.to_string(),
@@ -713,6 +714,7 @@ fn live_wasm_linux_warm_snapshot_capture_and_restore_across_sessions() {
             jit: true,
             network: false,
             offline: true,
+            ..WasmOsConfig::default()
         },
         mount_path: "/work".to_string(),
         vfs_base_prefix: "/work".to_string(),
@@ -771,6 +773,7 @@ fn live_wasm_linux_warm_snapshot_capture_and_restore_across_sessions() {
             jit: true,
             network: false,
             offline: true,
+            ..WasmOsConfig::default()
         },
         mount_path: "/work".to_string(),
         vfs_base_prefix: "/work".to_string(),
