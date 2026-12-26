@@ -309,15 +309,26 @@ fn detect_vm_host_memory_bytes() -> Option<u64> {
     }
 }
 
-/// Construct a Wasmtime 52 [`Engine`] for `wasm-os` micro-VMs, automatically wiring
-/// [`artifacts::apply_pooling_allocation_config`] (respecting `NANOCELL_OS_POOLING` and
-/// auto-falling back cleanly to `OnDemand` on `< 384 MiB` containers or restricted VA limits).
-///
-/// Returns `(engine, pooling_enabled)`.
-pub(crate) fn build_vm_engine_for_memory(
+/// Compute the safe process-wide JIT core-instance ceiling for a given Wasmtime pooling
+/// `total_core_instances` limit, always reserving generous headroom exclusively for Linux
+/// kernel task `Store` instantiations (`fork`/`clone`/vCPU bringup) so guest JIT blocks
+/// can never trigger `maximum concurrent limit of N for core instances reached`.
+pub(crate) fn jit_instance_cap_for_pool(total_core_instances: Option<usize>) -> usize {
+    let Some(total) = total_core_instances else {
+        return usize::MAX;
+    };
+    let kernel_headroom = if total <= 256 {
+        total / 2
+    } else {
+        (total / 4).clamp(256, 2048)
+    };
+    total.saturating_sub(kernel_headroom)
+}
+
+fn build_vm_engine_for_memory_inner(
     host_mem_bytes: Option<u64>,
     max_concurrent_vms: usize,
-) -> Result<(Engine, bool)> {
+) -> Result<(Engine, bool, Option<usize>)> {
     let mut cfg = base_vm_config();
     cfg.parallel_compilation(false);
     cfg.cranelift_opt_level(OptLevel::Speed);
@@ -328,6 +339,17 @@ pub(crate) fn build_vm_engine_for_memory(
         // layout (~500–800 KiB) exceeds the generic 256 KiB default; `max_core_instance_size`
         // in Wasmtime 52 is purely a per-module validation ceiling (0 extra VA reserved).
         pool.max_core_instance_size(2 * 1024 * 1024);
+        // Guest JIT blocks each instantiate a lightweight core `Instance` sharing `env.memory`
+        // and `env.table` (0 pooled memories/tables). On >= 4 GiB hosts, give core-instance
+        // metadata generous headroom (up to 16,384 slots) so multi-process workloads (CPython,
+        // gVisor, heavy shell pipelines) retain high JIT coverage alongside concurrent tasks.
+        let base_instances = pool.get_total_core_instances();
+        let target_instances = if base_instances >= 1024 {
+            base_instances.saturating_mul(4).min(16_384)
+        } else {
+            base_instances
+        };
+        pool.total_core_instances(target_instances);
         #[cfg(all(unix, target_arch = "x86_64", feature = "wasm-stack-switching"))]
         {
             pool.max_tables_per_module(stack_switch::WRAPPED_KERNEL_TABLES_PER_MODULE)
@@ -337,7 +359,7 @@ pub(crate) fn build_vm_engine_for_memory(
         cfg.async_stack_size(artifacts::pooling_async_stack_size(host_mem_bytes));
         cfg.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(pool));
         if let Ok(engine) = Engine::new(&cfg) {
-            return Ok((engine, true));
+            return Ok((engine, true, Some(target_instances as usize)));
         }
         // Safe automatic fallback to `OnDemand` if virtual address reservations fail
         // (e.g., strict `RLIMIT_AS` containers).
@@ -346,22 +368,48 @@ pub(crate) fn build_vm_engine_for_memory(
         fallback.cranelift_opt_level(OptLevel::Speed);
         let engine = Engine::new(&fallback)
             .map_err(|e| format_err!("failed to initialize Wasmtime engine: {e}"))?;
-        return Ok((engine, false));
+        return Ok((engine, false, None));
     }
     let engine = Engine::new(&cfg)
         .map_err(|e| format_err!("failed to initialize Wasmtime engine: {e}"))?;
-    Ok((engine, false))
+    Ok((engine, false, None))
 }
 
-fn shared_engine_slot() -> &'static std::result::Result<(Engine, bool), String> {
-    static ENGINE: OnceLock<std::result::Result<(Engine, bool), String>> = OnceLock::new();
+/// Construct a Wasmtime 52 [`Engine`] for `wasm-os` micro-VMs, automatically wiring
+/// [`artifacts::apply_pooling_allocation_config`] (respecting `NANOCELL_OS_POOLING` and
+/// auto-falling back cleanly to `OnDemand` on `< 384 MiB` containers or restricted VA limits).
+///
+/// Returns `(engine, pooling_enabled)`.
+#[allow(dead_code)]
+pub(crate) fn build_vm_engine_for_memory(
+    host_mem_bytes: Option<u64>,
+    max_concurrent_vms: usize,
+) -> Result<(Engine, bool)> {
+    let (engine, pooling, _) =
+        build_vm_engine_for_memory_inner(host_mem_bytes, max_concurrent_vms)?;
+    Ok((engine, pooling))
+}
+
+struct SharedEngineState {
+    engine: Engine,
+    pooling: bool,
+    pool_core_instances: Option<usize>,
+}
+
+fn shared_engine_slot() -> &'static std::result::Result<SharedEngineState, String> {
+    static ENGINE: OnceLock<std::result::Result<SharedEngineState, String>> = OnceLock::new();
     ENGINE.get_or_init(|| {
         let max_vms = std::env::var("NANOCELL_OS_MAX_CONCURRENT_VMS")
             .ok()
             .and_then(|raw| raw.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(DEFAULT_POOLING_MAX_CONCURRENT_VMS);
-        build_vm_engine_for_memory(detect_vm_host_memory_bytes(), max_vms)
+        build_vm_engine_for_memory_inner(detect_vm_host_memory_bytes(), max_vms)
+            .map(|(engine, pooling, pool_core_instances)| SharedEngineState {
+                engine,
+                pooling,
+                pool_core_instances,
+            })
             .map_err(|e| e.to_string())
     })
 }
@@ -375,7 +423,7 @@ fn shared_engine_slot() -> &'static std::result::Result<(Engine, bool), String> 
 pub(crate) fn shared_engine() -> Result<Engine> {
     shared_engine_slot()
         .as_ref()
-        .map(|(engine, _)| engine.clone())
+        .map(|s| s.engine.clone())
         .map_err(|e| format_err!("{e}"))
 }
 
@@ -385,7 +433,17 @@ pub(crate) fn shared_engine() -> Result<Engine> {
 pub(crate) fn shared_engine_uses_pooling() -> bool {
     shared_engine_slot()
         .as_ref()
-        .is_ok_and(|(_, pooling)| *pooling)
+        .is_ok_and(|s| s.pooling)
+}
+
+/// Maximum concurrent JIT core instances permitted across the process-wide [`shared_engine`],
+/// guaranteeing reserved pooling headroom for Linux kernel task `Store`s.
+pub(crate) fn shared_engine_jit_instance_cap() -> usize {
+    let total = shared_engine_slot()
+        .as_ref()
+        .ok()
+        .and_then(|s| s.pool_core_instances);
+    jit_instance_cap_for_pool(total)
 }
 
 fn guest_range(memory: usize, addr: u64, len: u64, limit: usize) -> Option<Range<usize>> {
@@ -4079,7 +4137,17 @@ fn start_forked_fiber(
         if !idle_stores.can_spawn_new(parked_count) {
             bail!("guest reached host fiber limit ({MAX_HOST_WORKERS})");
         }
-        let (mut store, instance) = instantiate_for_task(vm, cpu_id)?;
+        let (mut store, instance) = match instantiate_for_task(vm, cpu_id) {
+            Ok(pair) => pair,
+            Err(first_err) => {
+                // Reclaim pooled core instances from any cached idle stores and retry once.
+                if idle_stores.drain_idle() > 0 {
+                    instantiate_for_task(vm, cpu_id)?
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
         let ret_from_fork =
             instance.get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")?;
         ReusableTaskStore {
@@ -4244,10 +4312,16 @@ fn run_vcpu_fiber_loop(
     let mut cx = Context::from_waker(waker);
     let mut parked: HashMap<i64, TaskFiber, BuildHasherDefault<TaskPtrHasher>> =
         HashMap::with_capacity_and_hasher(32, BuildHasherDefault::default());
-    let pool_cfg = TaskStorePoolConfig::for_host_memory(
+    let mut pool_cfg = TaskStorePoolConfig::for_host_memory(
         (vm.memory_bytes >> 20) as u32,
         vm.cpus.len(),
     );
+    if shared_engine_uses_pooling() {
+        let jit_cap = shared_engine_jit_instance_cap();
+        let per_store_cap = (jit_cap / 16).clamp(64, 512);
+        pool_cfg.max_live_instances_per_store =
+            pool_cfg.max_live_instances_per_store.min(per_store_cap);
+    }
     let mut idle_stores: TaskStorePool<ReusableTaskStore> = TaskStorePool::new(pool_cfg);
     let mut dropped_scratch: Vec<i64> = Vec::with_capacity(16);
 
