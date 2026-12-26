@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
@@ -336,7 +337,8 @@ pub struct NativeVfs {
     mount_root: Arc<VfsRwLock<MountVfs>>,
     overlays: Arc<Mutex<HashMap<String, OverlayMountRecord>>>,
     primary_mount: Arc<Mutex<Option<String>>>,
-    device_policy: Mutex<Option<DevicePolicyChecker>>,
+    has_device_policy: AtomicBool,
+    device_policy: RwLock<Option<DevicePolicyChecker>>,
     is_policy_view: bool,
 }
 
@@ -345,9 +347,14 @@ impl NativeVfs {
         Arc::clone(&self.inner)
     }
 
+    /// Lock-free on the common path (`has_device_policy == false`); uses a shared read lock
+    /// when a policy view is active so concurrent `execBash`/`execPy` calls never serialize.
     pub(crate) fn device_policy(&self) -> Option<DevicePolicyChecker> {
+        if !self.has_device_policy.load(Ordering::Acquire) {
+            return None;
+        }
         self.device_policy
-            .lock()
+            .read()
             .ok()
             .and_then(|guard| guard.clone())
     }
@@ -397,7 +404,8 @@ impl NativeVfs {
             mount_root,
             overlays: Arc::new(Mutex::new(overlays)),
             primary_mount: Arc::new(Mutex::new(primary_mount)),
-            device_policy: Mutex::new(None),
+            has_device_policy: AtomicBool::new(false),
+            device_policy: RwLock::new(None),
             is_policy_view: false,
         }
     }
@@ -581,7 +589,8 @@ impl NativeVfs {
             mount_root: Arc::clone(&base.mount_root),
             overlays: Arc::clone(&base.overlays),
             primary_mount: Arc::clone(&base.primary_mount),
-            device_policy: Mutex::new(Some(dev_checker)),
+            has_device_policy: AtomicBool::new(true),
+            device_policy: RwLock::new(Some(dev_checker)),
             is_policy_view: true,
         })
     }
@@ -602,11 +611,23 @@ impl NativeVfs {
         Ok(Buffer::from(bytes))
     }
 
+    /// Zero-copy UTF-8 text read under a shared VFS read lock: reuses the `Vec<u8>` buffer
+    /// directly via `String::from_utf8` for valid UTF-8, falling back to lossy decoding only
+    /// when invalid byte sequences are present.
     #[napi]
     pub fn read_text_file(&self, path: String) -> Result<String> {
-        self.lock_vfs()?
-            .read_text_file(&path)
-            .map_err(vfs_err_to_napi)
+        let shared = {
+            let g = self.read_vfs()?;
+            g.read_file_shared(&path).map_err(vfs_err_to_napi)?
+        };
+        let bytes = match shared {
+            Some(bytes) => bytes,
+            None => self.lock_vfs()?.read_file(&path).map_err(vfs_err_to_napi)?,
+        };
+        match String::from_utf8(bytes) {
+            Ok(s) => Ok(s),
+            Err(e) => Ok(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        }
     }
 
     /// Zero-copy write: borrows V8 `Buffer`/`Uint8Array` backing memory directly as `&[u8]`.
@@ -650,13 +671,55 @@ impl NativeVfs {
             .map_err(vfs_err_to_napi)
     }
 
-    /// Zero-copy range read returning external `Buffer`.
+    /// Zero-copy range read returning external `Buffer` under a shared VFS read lock.
     #[napi]
     pub fn read_at(&self, path: String, offset: i64, length: u32) -> Result<Buffer> {
-        let bytes = self
-            .lock_vfs()?
-            .read_at(&path, offset.max(0) as u64, length as usize)
-            .map_err(vfs_err_to_napi)?;
+        const SMALL_DIRECT_READ_BYTES: usize = 8 * 1024;
+        let off = offset.max(0) as u64;
+        let len = length as usize;
+        let shared = {
+            let g = self.read_vfs()?;
+            if len <= SMALL_DIRECT_READ_BYTES {
+                let mut buf = vec![0u8; len];
+                match g
+                    .read_at_into_shared(&path, off, &mut buf)
+                    .map_err(vfs_err_to_napi)?
+                {
+                    Some(n) => {
+                        buf.truncate(n);
+                        Some(buf)
+                    }
+                    None => None,
+                }
+            } else {
+                // Cap pre-allocation to remaining file bytes so large `length` requests
+                // against small files never over-allocate V8 external buffer memory.
+                match g.stat_shared(&path).map_err(vfs_err_to_napi)? {
+                    Some(st) if st.file_type == nanocell_vfs::FileType::File => {
+                        let cap = st.size.saturating_sub(off).min(len as u64) as usize;
+                        let mut buf = vec![0u8; cap];
+                        match g
+                            .read_at_into_shared(&path, off, &mut buf)
+                            .map_err(vfs_err_to_napi)?
+                        {
+                            Some(n) => {
+                                buf.truncate(n);
+                                Some(buf)
+                            }
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+        };
+        let bytes = match shared {
+            Some(bytes) => bytes,
+            None => self
+                .lock_vfs()?
+                .read_at(&path, off, len)
+                .map_err(vfs_err_to_napi)?,
+        };
         Ok(Buffer::from(bytes))
     }
 
@@ -935,18 +998,63 @@ impl NativeVfs {
 
     #[napi]
     pub fn stat_inode(&self, ino: i64) -> Result<JsVfsStat> {
-        self.lock_vfs()?
-            .stat_inode(ino)
-            .map(Into::into)
-            .map_err(vfs_err_to_napi)
+        let shared = {
+            let g = self.read_vfs()?;
+            g.stat_inode_shared(ino).map_err(vfs_err_to_napi)?
+        };
+        let st = match shared {
+            Some(st) => st,
+            None => self.lock_vfs()?.stat_inode(ino).map_err(vfs_err_to_napi)?,
+        };
+        Ok(st.into())
     }
 
     #[napi]
     pub fn read_inode_at(&self, ino: i64, offset: i64, length: u32) -> Result<Buffer> {
-        let bytes = self
-            .lock_vfs()?
-            .read_inode_at(ino, offset.max(0) as u64, length as usize)
-            .map_err(vfs_err_to_napi)?;
+        const SMALL_DIRECT_READ_BYTES: usize = 8 * 1024;
+        let off = offset.max(0) as u64;
+        let len = length as usize;
+        let shared = {
+            let g = self.read_vfs()?;
+            if len <= SMALL_DIRECT_READ_BYTES {
+                let mut buf = vec![0u8; len];
+                match g
+                    .read_inode_at_into_shared(ino, off, &mut buf)
+                    .map_err(vfs_err_to_napi)?
+                {
+                    Some(n) => {
+                        buf.truncate(n);
+                        Some(buf)
+                    }
+                    None => None,
+                }
+            } else {
+                match g.stat_inode_shared(ino).map_err(vfs_err_to_napi)? {
+                    Some(st) if st.file_type == nanocell_vfs::FileType::File => {
+                        let cap = st.size.saturating_sub(off).min(len as u64) as usize;
+                        let mut buf = vec![0u8; cap];
+                        match g
+                            .read_inode_at_into_shared(ino, off, &mut buf)
+                            .map_err(vfs_err_to_napi)?
+                        {
+                            Some(n) => {
+                                buf.truncate(n);
+                                Some(buf)
+                            }
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+        };
+        let bytes = match shared {
+            Some(bytes) => bytes,
+            None => self
+                .lock_vfs()?
+                .read_inode_at(ino, off, len)
+                .map_err(vfs_err_to_napi)?,
+        };
         Ok(Buffer::from(bytes))
     }
 
@@ -1335,7 +1443,8 @@ impl NativeVfs {
     /// callback without disturbing the underlying root storage.
     #[napi]
     pub fn close(&self) {
-        if let Ok(mut dp) = self.device_policy.lock() {
+        self.has_device_policy.store(false, Ordering::Release);
+        if let Ok(mut dp) = self.device_policy.write() {
             *dp = None;
         }
         if let Ok(mut inner) = self.inner.lock() {
@@ -1507,5 +1616,54 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&host_dir);
+    }
+
+    #[test]
+    fn shared_read_fast_paths_handle_utf8_lossy_ranges_and_inodes() {
+        let vfs = NativeVfs::memory().unwrap();
+        // Valid UTF-8 zero-copy read_text_file
+        vfs.write_file(
+            "/utf8.txt".into(),
+            Either::B("hello world 🌍".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            vfs.read_text_file("/utf8.txt".into()).unwrap(),
+            "hello world 🌍"
+        );
+
+        // Invalid UTF-8 bytes fall back to lossy decoding identically to Vfs::read_text_file
+        vfs.lock_vfs()
+            .unwrap()
+            .write_file("/raw.bin", &[b'A', 0xFF, b'B'], WriteFileOptions::default())
+            .unwrap();
+        assert_eq!(
+            vfs.read_text_file("/raw.bin".into()).unwrap(),
+            "A\u{FFFD}B"
+        );
+
+        // read_at small & large (capped against file size) & past EOF & EISDIR
+        let small = vfs.read_at("/utf8.txt".into(), 6, 5).unwrap();
+        assert_eq!(small.as_ref(), b"world");
+        let capped = vfs.read_at("/utf8.txt".into(), 0, 1024 * 1024).unwrap();
+        assert_eq!(capped.as_ref(), "hello world 🌍".as_bytes());
+        let past_eof = vfs.read_at("/utf8.txt".into(), 9999, 64).unwrap();
+        assert!(past_eof.is_empty());
+        vfs.mkdir("/dir".into(), None).unwrap();
+        assert!(vfs.read_at("/dir".into(), 0, 16).is_err());
+
+        // Inode shared stat & read_inode_at fast paths
+        let ino = vfs.open_inode("/utf8.txt".into(), Some(true)).unwrap();
+        let st = vfs.stat_inode(ino).unwrap();
+        assert_eq!(st.size as usize, "hello world 🌍".len());
+        let ino_small = vfs.read_inode_at(ino, 0, 5).unwrap();
+        assert_eq!(ino_small.as_ref(), b"hello");
+        let ino_capped = vfs.read_inode_at(ino, 6, 65536).unwrap();
+        assert_eq!(ino_capped.as_ref(), "world 🌍".as_bytes());
+        vfs.close_inode(ino);
+
+        // Lock-free device_policy fast path returns None when no policy view is attached
+        assert!(vfs.device_policy().is_none());
     }
 }

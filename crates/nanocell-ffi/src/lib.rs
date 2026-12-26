@@ -22,6 +22,7 @@ use nanocell_core::{
     UUTILS_COREUTILS_COMMANDS, WASM_TOOLBOX_COMMANDS, default_toolbox_commands,
     detect_os_capabilities,
 };
+use serde::Serialize;
 
 pub use buffer::{
     NanocellBuffer, NanocellExecOutput, nanocell_buffer_free, nanocell_exec_output_free,
@@ -103,50 +104,83 @@ pub extern "C" fn nanocell_ffi_abi_version() -> u32 {
     NANOCELL_FFI_ABI_VERSION
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolboxCapabilitiesDto<'a> {
+    wasm_files: &'a [&'a str],
+    coreutils_commands: &'a [&'a str],
+    native_builtin_commands: &'a [&'a str],
+    wasm_toolbox_commands: &'a [&'a str],
+    default_commands: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FfiCapabilitiesDto<'a, O: Serialize> {
+    abi_version: u32,
+    crate_version: &'static str,
+    target_triple: &'static str,
+    build_profile: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git_sha: Option<&'static str>,
+    runtimes: &'static [&'static str],
+    ptc: bool,
+    binary_safe_ptc: bool,
+    wit_ptc: bool,
+    staged_external_tools: bool,
+    network_policy: bool,
+    wasip3_plugins: bool,
+    wasip3_http: bool,
+    host_mounts: bool,
+    overlay_cow: bool,
+    snapshots: bool,
+    streaming_output: bool,
+    shell_commands: bool,
+    shell_interpreters: bool,
+    audit: bool,
+    custom_devices: bool,
+    os_sandbox: O,
+    toolbox: ToolboxCapabilitiesDto<'a>,
+}
+
 /// Returns a UTF-8 JSON object describing supported ABI v4 capabilities and build metadata.
 #[unsafe(no_mangle)]
 pub extern "C" fn nanocell_ffi_capabilities_json() -> NanocellBuffer {
     catch_unwind(AssertUnwindSafe(|| {
-        let os_caps = detect_os_capabilities();
-        let mut payload = serde_json::json!({
-            "abiVersion": NANOCELL_FFI_ABI_VERSION,
-            "crateVersion": env!("CARGO_PKG_VERSION"),
-            "targetTriple": option_env!("NANOCELL_BUILD_TARGET").unwrap_or("unknown"),
-            "buildProfile": option_env!("NANOCELL_BUILD_PROFILE").unwrap_or("unknown"),
-            "runtimes": ["ts", "js", "py", "bash", "os"],
-            "ptc": true,
-            "binarySafePtc": true,
-            "witPtc": true,
-            "stagedExternalTools": true,
-            "networkPolicy": true,
-            "wasip3Plugins": true,
-            "wasip3Http": true,
-            "hostMounts": true,
-            "overlayCow": true,
-            "snapshots": true,
-            "streamingOutput": true,
-            "shellCommands": true,
-            "shellInterpreters": true,
-            "audit": true,
-            "customDevices": false,
-            "osSandbox": os_caps,
-            "toolbox": {
-                "wasmFiles": DEFAULT_TOOLBOX_WASM_FILES,
-                "coreutilsCommands": UUTILS_COREUTILS_COMMANDS,
-                "nativeBuiltinCommands": NATIVE_BUILTIN_COMMANDS,
-                "wasmToolboxCommands": WASM_TOOLBOX_COMMANDS,
-                "defaultCommands": default_toolbox_commands()
-            }
-        });
-        if let Some(sha) = option_env!("NANOCELL_BUILD_GIT_SHA")
-            && let Some(obj) = payload.as_object_mut()
-        {
-            obj.insert(
-                "gitSha".to_string(),
-                serde_json::Value::String(sha.to_string()),
-            );
-        }
-        NanocellBuffer::from_string(payload.to_string())
+        let payload = FfiCapabilitiesDto {
+            abi_version: NANOCELL_FFI_ABI_VERSION,
+            crate_version: env!("CARGO_PKG_VERSION"),
+            target_triple: option_env!("NANOCELL_BUILD_TARGET").unwrap_or("unknown"),
+            build_profile: option_env!("NANOCELL_BUILD_PROFILE").unwrap_or("unknown"),
+            git_sha: option_env!("NANOCELL_BUILD_GIT_SHA"),
+            runtimes: &["ts", "js", "py", "bash", "os"],
+            ptc: true,
+            binary_safe_ptc: true,
+            wit_ptc: true,
+            staged_external_tools: true,
+            network_policy: true,
+            wasip3_plugins: true,
+            wasip3_http: true,
+            host_mounts: true,
+            overlay_cow: true,
+            snapshots: true,
+            streaming_output: true,
+            shell_commands: true,
+            shell_interpreters: true,
+            audit: true,
+            custom_devices: false,
+            os_sandbox: detect_os_capabilities(),
+            toolbox: ToolboxCapabilitiesDto {
+                wasm_files: DEFAULT_TOOLBOX_WASM_FILES,
+                coreutils_commands: UUTILS_COREUTILS_COMMANDS,
+                native_builtin_commands: NATIVE_BUILTIN_COMMANDS,
+                wasm_toolbox_commands: WASM_TOOLBOX_COMMANDS,
+                default_commands: default_toolbox_commands(),
+            },
+        };
+        serde_json::to_vec(&payload)
+            .map(NanocellBuffer::from_vec)
+            .unwrap_or_else(|_| NanocellBuffer::empty())
     }))
     .unwrap_or_else(|_| NanocellBuffer::empty())
 }

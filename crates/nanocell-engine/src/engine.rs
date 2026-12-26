@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use wasmtime::component::Linker;
 use wasmtime::error::Context;
 use wasmtime::{
-    Config, Engine, InstanceAllocationStrategy, OptLevel, PoolingAllocationConfig, Result,
+    Config, Enabled, Engine, InstanceAllocationStrategy, OptLevel, PoolingAllocationConfig, Result,
+    WasmBacktraceDetails,
 };
 use wasmtime_wasi::WasiCtx;
 use wasmtime_wasi::p3::bindings::CommandPre;
@@ -275,23 +276,31 @@ fn build_wasmtime_engine(pooling: bool, max_store_memory_bytes: usize) -> Result
     config.memory_init_cow(true);
     config.cranelift_opt_level(OptLevel::SpeedAndSize);
     config.generate_address_map(false);
+    config.wasm_backtrace_max_frames(None);
+    config.wasm_backtrace_details(WasmBacktraceDetails::Disable);
     // Wasmtime requires native unwind info on Windows (x64 SEH / `.pdata`) and rejects disabling it.
-    if !cfg!(target_os = "windows") {
-        config.native_unwind_info(false);
-    }
+    #[cfg(not(target_os = "windows"))]
+    config.native_unwind_info(false);
     if pooling {
         let mut pool = PoolingAllocationConfig::default();
         pool.total_component_instances(24);
         pool.total_core_instances(96);
         pool.total_memories(32);
         pool.total_tables(48);
+        pool.total_stacks(32);
         pool.max_memory_size(max_store_memory_bytes.max(64 * 1024));
         pool.max_memories_per_component(8);
         pool.max_tables_per_component(16);
         pool.max_core_instances_per_component(64);
+        pool.max_unused_warm_slots(24);
+        pool.decommit_batch_size(4);
+        pool.linear_memory_keep_resident(256 * 1024);
+        pool.table_keep_resident(64 * 1024);
+        pool.async_stack_keep_resident(64 * 1024);
+        pool.pagemap_scan(Enabled::Auto);
         config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
     }
-    Engine::new(&config).context("create Wasmtime 51 Engine")
+    Engine::new(&config).context("create Wasmtime 52 Engine")
 }
 
 /// Top-level Wasmtime 51 dynamic `.wasm` component assembler engine.
@@ -524,7 +533,11 @@ impl NanocellEngine {
         let brush_pre = self.get_or_load_brush()?;
 
         let t0 = Instant::now();
-        let cwd = normalize_path(&opts.cwd).unwrap_or_else(|_| "/".to_string());
+        let cwd = if opts.cwd == "/" {
+            "/".to_string()
+        } else {
+            normalize_path(&opts.cwd).unwrap_or_else(|_| "/".to_string())
+        };
         let wrapped = wrap_shebang_script(script);
         let body = wrapped.as_deref().unwrap_or(script);
         let effective_script = build_effective_bash_script(&cwd, &[], &opts.args, body);
@@ -711,8 +724,12 @@ impl NanocellEngine {
         let (stderr_bytes, stderr_truncated) = stderr_cap.take_bytes();
         let (network_blocked_count, network_blocked_targets) = network_blocks.snapshot();
         let escalation_hint = if exit_code != 0 && !timed_out && !aborted {
-            let stderr_lossy = String::from_utf8_lossy(&stderr_bytes);
-            crate::escalation::detect_shell_escalation_hint(exit_code, &stderr_lossy)
+            if stderr_bytes.is_empty() {
+                crate::escalation::detect_shell_escalation_hint(exit_code, "")
+            } else {
+                let stderr_lossy = String::from_utf8_lossy(&stderr_bytes);
+                crate::escalation::detect_shell_escalation_hint(exit_code, &stderr_lossy)
+            }
         } else {
             None
         };
@@ -937,5 +954,22 @@ mod shebang_tests {
         tokio::time::timeout(Duration::from_millis(200), fut)
             .await
             .expect("cancelled() created before abort() must not miss wakeup");
+    }
+
+    #[test]
+    fn wasmtime_engine_builds_cleanly_in_ondemand_and_pooling_modes() {
+        let on_demand = build_wasmtime_engine(false, DEFAULT_MEMORY_LIMIT_BYTES)
+            .expect("create on-demand engine");
+        let pooling = build_wasmtime_engine(true, DEFAULT_MEMORY_LIMIT_BYTES)
+            .expect("create pooling engine");
+        // Both allocation strategies share identical compilation settings, so precompiled
+        // `.cwasm` artifacts remain interchangeable across on-demand and pooling engines.
+        let hash = |e: &Engine| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            e.precompile_compatibility_hash().hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash(&on_demand), hash(&pooling));
     }
 }

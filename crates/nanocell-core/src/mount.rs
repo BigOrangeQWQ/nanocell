@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use nanocell_vfs::{
     CommitResult, DiffEntry, HostRoVfs, MemoryVfs, MountVfs, OverlayVfs, OverlayVfsOptions,
@@ -174,7 +174,7 @@ struct MountRegistryState {
 /// `mount`/`unmount` calls cannot race across dependent-alias checks and table mutations.
 #[derive(Default)]
 pub struct SessionMounts {
-    state: Mutex<MountRegistryState>,
+    state: RwLock<MountRegistryState>,
 }
 
 impl SessionMounts {
@@ -187,11 +187,12 @@ impl SessionMounts {
         target_guest_path: &str,
         action: &str,
     ) -> CoreResult<()> {
-        let dependents: Vec<&str> = mounts
-            .values()
-            .filter(|m| m.target_guest_path.as_deref() == Some(target_guest_path))
-            .map(|m| m.guest_path.as_str())
-            .collect();
+        let mut dependents: Vec<&str> = Vec::new();
+        for m in mounts.values() {
+            if m.target_guest_path.as_deref() == Some(target_guest_path) {
+                dependents.push(m.guest_path.as_str());
+            }
+        }
         if !dependents.is_empty() {
             return Err(CoreError::invalid_arg(format!(
                 "cannot {action} '{target_guest_path}' while alias mount(s) [{}] still reference it; unmount aliases first",
@@ -228,8 +229,8 @@ impl SessionMounts {
     ) -> CoreResult<MountInfo> {
         let mut state = self
             .state
-            .lock()
-            .map_err(|_| CoreError::runtime("mount registry mutex poisoned"))?;
+            .write()
+            .map_err(|_| CoreError::runtime("mount registry lock poisoned"))?;
 
         match spec {
             MountSpec::Host {
@@ -427,8 +428,8 @@ impl SessionMounts {
         }
         let mut state = self
             .state
-            .lock()
-            .map_err(|_| CoreError::runtime("mount registry mutex poisoned"))?;
+            .write()
+            .map_err(|_| CoreError::runtime("mount registry lock poisoned"))?;
         Self::ensure_no_dependent_aliases_locked(&state.mounts, &norm, "unmount")?;
         {
             let mut root = mount_root
@@ -444,7 +445,7 @@ impl SessionMounts {
     /// List all tracked non-root mounts sorted by `guestPath`.
     pub fn list(&self) -> Vec<MountInfo> {
         self.state
-            .lock()
+            .read()
             .map(|g| g.mounts.values().cloned().collect())
             .unwrap_or_default()
     }
@@ -459,8 +460,8 @@ impl SessionMounts {
         let norm = normalize_path(trimmed)?;
         let state = self
             .state
-            .lock()
-            .map_err(|_| CoreError::runtime("mount registry mutex poisoned"))?;
+            .read()
+            .map_err(|_| CoreError::runtime("mount registry lock poisoned"))?;
         if let Some(rec) = state.overlays.get(&norm) {
             return match &rec.backing {
                 HostMountBacking::Cow(overlay) => Ok(Arc::clone(overlay)),

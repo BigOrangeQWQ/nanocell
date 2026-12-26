@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, RwLock, mpsc};
 
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
@@ -576,21 +576,54 @@ pub(crate) fn resolve_ptc_exec_inputs(
     }
 }
 
+const NETWORK_POLICY_CACHE_CAP: usize = 16;
+const NETWORK_POLICY_CACHE_MAX_JSON_BYTES: usize = 16 * 1024;
+
+fn network_policy_cache() -> &'static RwLock<Vec<(String, Arc<NetworkPolicy>)>> {
+    static CACHE: OnceLock<RwLock<Vec<(String, Arc<NetworkPolicy>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(Vec::with_capacity(NETWORK_POLICY_CACHE_CAP)))
+}
+
 pub(crate) fn parse_network_policy_json(
     raw: Option<&str>,
 ) -> Result<Option<Arc<NetworkPolicy>>> {
-    match raw {
-        Some(text) if !text.trim().is_empty() => {
-            let parsed = serde_json::from_str::<NetworkPolicy>(text).map_err(|e| {
-                Error::new(
-                    Status::InvalidArg,
-                    format!("Invalid networkPolicyJson: {e}"),
-                )
-            })?;
-            Ok(Some(Arc::new(parsed)))
-        }
-        _ => Ok(None),
+    let Some(text) = raw else {
+        return Ok(None);
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
     }
+
+    // Fast path: reuse parsed `Arc<NetworkPolicy>` when consecutive exec calls pass the
+    // exact same `networkPolicyJson` string (zero JSON re-parse, zero heap allocation).
+    if trimmed.len() <= NETWORK_POLICY_CACHE_MAX_JSON_BYTES
+        && let Ok(guard) = network_policy_cache().read()
+        && let Some((_, policy)) = guard.iter().rev().find(|(k, _)| k.as_str() == trimmed)
+    {
+        return Ok(Some(Arc::clone(policy)));
+    }
+
+    let parsed = serde_json::from_str::<NetworkPolicy>(trimmed).map_err(|e| {
+        Error::new(
+            Status::InvalidArg,
+            format!("Invalid networkPolicyJson: {e}"),
+        )
+    })?;
+    let arc = Arc::new(parsed);
+
+    if trimmed.len() <= NETWORK_POLICY_CACHE_MAX_JSON_BYTES
+        && let Ok(mut guard) = network_policy_cache().write()
+    {
+        if !guard.iter().any(|(k, _)| k.as_str() == trimmed) {
+            if guard.len() >= NETWORK_POLICY_CACHE_CAP {
+                guard.remove(0);
+            }
+            guard.push((trimmed.to_string(), Arc::clone(&arc)));
+        }
+    }
+
+    Ok(Some(arc))
 }
 
 pub(crate) fn make_ptc_handler(tsfn: Option<JsPtcTsfn>) -> Option<PtcToolHandler> {
@@ -602,9 +635,9 @@ pub(crate) fn make_ptc_handler(tsfn: Option<JsPtcTsfn>) -> Option<PtcToolHandler
                 let args_json =
                     serde_json::to_string(&req.args).unwrap_or_else(|_| "{}".to_string());
                 let js_req = JsPtcToolRequest {
-                    tool: req.tool.clone(),
-                    namespace: req.namespace.clone(),
-                    name: req.name.clone(),
+                    tool: req.tool,
+                    namespace: req.namespace,
+                    name: req.name,
                     args_json,
                     binary_input: req.binary_input.map(Buffer::from),
                     cwd: req.cwd,
@@ -925,5 +958,26 @@ mod tests {
         assert_eq!(js_py.value_json.as_deref(), Some("\"ok\""));
         assert_eq!(js_py.stdout, "hello");
         assert!(js_py.escalation_hint.is_none());
+    }
+
+    #[test]
+    fn parse_network_policy_json_caches_identical_policies_and_rejects_invalid() {
+        assert!(parse_network_policy_json(None).unwrap().is_none());
+        assert!(parse_network_policy_json(Some("   ")).unwrap().is_none());
+
+        let raw = r#"{"allowNetwork":true,"blockPrivateNetworks":true,"allowDomains":["example.com"]}"#;
+        let first = parse_network_policy_json(Some(raw))
+            .unwrap()
+            .expect("first parse");
+        let second = parse_network_policy_json(Some(raw))
+            .unwrap()
+            .expect("cached parse");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated identical networkPolicyJson must reuse cached Arc<NetworkPolicy>"
+        );
+
+        let err = parse_network_policy_json(Some("{not valid json")).unwrap_err();
+        assert_eq!(err.status, Status::InvalidArg);
     }
 }

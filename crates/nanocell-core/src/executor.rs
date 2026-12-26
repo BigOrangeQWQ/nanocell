@@ -21,15 +21,21 @@ use crate::monty::{MontyExecOptions, MontyExecResult, exec_monty_with_catalog};
 use crate::ptc::PtcRenderedCatalog;
 use crate::quickjs::{QuickJsExecOptions, QuickJsExecResult, exec_quickjs_with_catalog};
 use crate::shell_bridge::{
-    ShellBridgeConfig, ShellBridgeExtra, build_shell_interpreter_overrides_with_extra,
+    ShellBridgeConfig, ShellBridgeExtra, insert_shell_interpreter_overrides_with_extra,
     register_shell_interpreters,
 };
 
 fn is_component_disabled(disabled_wasm: &[String], target: &str) -> bool {
     disabled_wasm.iter().any(|raw| {
-        let norm = raw.trim().to_ascii_lowercase();
-        let stem = norm.strip_suffix(".wasm").unwrap_or(&norm);
-        stem == target
+        let trimmed = raw.trim();
+        let stem = if trimmed.len() >= 5
+            && trimmed.as_bytes()[trimmed.len() - 5..].eq_ignore_ascii_case(b".wasm")
+        {
+            &trimmed[..trimmed.len() - 5]
+        } else {
+            trimmed
+        };
+        stem.eq_ignore_ascii_case(target)
     })
 }
 
@@ -133,14 +139,14 @@ impl CoreExecutor {
     ) -> Result<RawExecResult, String> {
         extra.enable_python &= self.enable_python;
         extra.enable_js &= self.enable_js;
-        if let Some(mut cfg) = bridge_cfg {
-            if cfg.engine.is_none() {
+        if let Some(mut cfg) = bridge_cfg
+            && extra.register_shell_interpreters
+            && (extra.enable_python || extra.enable_js)
+        {
+            if extra.enable_python && cfg.engine.is_none() {
                 cfg.engine = Some(Arc::downgrade(&self.engine));
             }
-            let overrides = build_shell_interpreter_overrides_with_extra(cfg, extra);
-            for (cmd, handler) in overrides {
-                opts.native_commands.entry(cmd).or_insert(handler);
-            }
+            insert_shell_interpreter_overrides_with_extra(&mut opts.native_commands, cfg, extra);
         }
 
         let mut raw = self
@@ -149,7 +155,12 @@ impl CoreExecutor {
             .await
             .map_err(|e| format!("{e:#}"))?;
 
-        if raw.escalation_hint.is_none() && raw.exit_code != 0 && !raw.timed_out && !raw.aborted {
+        if raw.escalation_hint.is_none()
+            && raw.exit_code != 0
+            && !raw.timed_out
+            && !raw.aborted
+            && !raw.stderr_bytes.is_empty()
+        {
             let stderr_lossy = String::from_utf8_lossy(&raw.stderr_bytes);
             raw.escalation_hint =
                 detect_interpreter_escalation_hint(raw.exit_code, &stderr_lossy);
@@ -270,5 +281,13 @@ mod tests {
             .expect("exec_py");
         assert_eq!(py_res.exit_code, 0);
         assert_eq!(py_res.value_json.as_deref(), Some("\"from-js-to-py\""));
+    }
+
+    #[test]
+    fn is_component_disabled_matches_case_and_wasm_suffix_without_alloc() {
+        let disabled = vec![" Monty.WASM ".to_string(), "QuickJS".to_string()];
+        assert!(is_component_disabled(&disabled, "monty"));
+        assert!(is_component_disabled(&disabled, "quickjs"));
+        assert!(!is_component_disabled(&disabled, "curl"));
     }
 }

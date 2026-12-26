@@ -294,7 +294,7 @@ fn du_walk(
                 && opts.max_depth.is_none_or(|md| depth <= md));
         if should_print {
             let term = if opts.null_term { '\0' } else { '\n' };
-            out.push_str(&format!("{}\t{}{term}", du_format_size(sz, opts), display_path));
+            let _ = write!(out, "{}\t{}{term}", du_format_size(sz, opts), display_path);
         }
         return Some(sz);
     }
@@ -312,7 +312,7 @@ fn du_walk(
     };
 
     let entries = if opts.summarize {
-        crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.readdir(vfs_path))
+        crate::vfs_readdir(&ctx.vfs, vfs_path)
     } else {
         read_sorted_dir(ctx, vfs_path)
     };
@@ -368,11 +368,12 @@ fn du_walk(
         depth == 0 || (!opts.summarize && opts.max_depth.is_none_or(|md| depth <= md));
     if should_print {
         let term = if opts.null_term { '\0' } else { '\n' };
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "{}\t{}{term}",
             du_format_size(total, opts),
             display_path
-        ));
+        );
     }
     Some(total)
 }
@@ -510,7 +511,7 @@ fn sum_vfs_tree(ctx: &ChildRunContext, root: &str, max_nodes: usize) -> (u64, u6
             if cur == "/host" && root == "/" {
                 continue;
             }
-            if let Ok(entries) = crate::lock_vfs(&ctx.vfs).and_then(|mut vfs| vfs.readdir(&cur)) {
+            if let Ok(entries) = crate::vfs_readdir(&ctx.vfs, &cur) {
                 for ent in entries {
                     stack.push(join_child_path(&cur, &ent.name));
                 }
@@ -608,13 +609,13 @@ pub(crate) async fn run_df(
 
     if targets.is_empty() {
         push_df_row(ctx, &mut rows, "/", 8192, false, "/");
-        if crate::lock_vfs(&ctx.vfs).is_ok_and(|mut g| g.exists("/tmp")) {
+        if crate::vfs_exists(&ctx.vfs, "/tmp") {
             push_df_row(ctx, &mut rows, "/tmp", 4096, true, "/tmp");
         }
     } else {
         for t in &targets {
             let full = resolve_path(&ctx.cwd, t);
-            let exists = crate::lock_vfs(&ctx.vfs).is_ok_and(|mut g| g.exists(&full));
+            let exists = crate::vfs_exists(&ctx.vfs, &full);
             if !exists {
                 had_err = true;
                 let _ = stderr_pipe
@@ -1098,59 +1099,64 @@ struct TreeOpts {
     include_pattern: Option<String>,
 }
 
-fn tree_decorate(
+fn write_tree_decorated(
     ctx: &ChildRunContext,
     vfs_path: &str,
     name: &str,
     ft: FileType,
     opts: &TreeOpts,
-) -> String {
-    let mut meta_parts: Vec<String> = Vec::new();
-    let st = if opts.show_perms || opts.show_size || opts.human || opts.classify {
-        crate::lock_vfs(&ctx.vfs)
-            .ok()
-            .and_then(|mut g| g.lstat(vfs_path).ok())
+    out: &mut String,
+) {
+    let needs_stat = opts.show_perms || opts.show_size || opts.human || opts.classify;
+    if !needs_stat && ft != FileType::Symlink {
+        out.push_str(name);
+        return;
+    }
+    let st = if needs_stat {
+        crate::vfs_lstat(&ctx.vfs, vfs_path).ok()
     } else {
         None
     };
-    if opts.show_perms {
-        if let Some(ref s) = st {
-            meta_parts.push(format_mode_string(s.file_type, s.mode));
+    if (opts.show_perms || opts.human || opts.show_size)
+        && let Some(ref s) = st
+    {
+        out.push('[');
+        let mut wrote_meta = false;
+        if opts.show_perms {
+            out.push_str(&format_mode_string(s.file_type, s.mode));
+            wrote_meta = true;
         }
-    }
-    if opts.human {
-        if let Some(ref s) = st {
-            meta_parts.push(format!("{:>5}", format_human_size(s.size, false)));
+        if opts.human {
+            if wrote_meta {
+                out.push(' ');
+            }
+            let _ = write!(out, "{:>5}", format_human_size(s.size, false));
+        } else if opts.show_size {
+            if wrote_meta {
+                out.push(' ');
+            }
+            let _ = write!(out, "{:>11}", s.size);
         }
-    } else if opts.show_size {
-        if let Some(ref s) = st {
-            meta_parts.push(format!("{:>11}", s.size));
-        }
+        out.push_str("]  ");
     }
 
-    let mut label = String::new();
-    if !meta_parts.is_empty() {
-        label.push('[');
-        label.push_str(&meta_parts.join(" "));
-        label.push_str("]  ");
-    }
-    label.push_str(name);
+    out.push_str(name);
     if ft == FileType::Symlink {
-        if let Ok(target) = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.readlink(vfs_path)) {
-            label.push_str(&format!(" -> {target}"));
+        if let Ok(target) = crate::vfs_readlink(&ctx.vfs, vfs_path) {
+            out.push_str(" -> ");
+            out.push_str(&target);
         }
     } else if opts.classify {
         match ft {
-            FileType::Dir => label.push('/'),
+            FileType::Dir => out.push('/'),
             FileType::File => {
                 if st.as_ref().is_some_and(|s| s.mode & 0o111 != 0) {
-                    label.push('*');
+                    out.push('*');
                 }
             }
-            FileType::Symlink => label.push('@'),
+            FileType::Symlink => out.push('@'),
         }
     }
-    label
 }
 
 fn read_filtered_tree_entries(
@@ -1159,9 +1165,7 @@ fn read_filtered_tree_entries(
     opts: &TreeOpts,
     apply_sort_opts: bool,
 ) -> Option<Vec<VfsDirent>> {
-    let mut entries = crate::lock_vfs(&ctx.vfs)
-        .and_then(|mut g| g.readdir(vfs_path))
-        .ok()?;
+    let mut entries = crate::vfs_readdir(&ctx.vfs, vfs_path).ok()?;
     entries.retain(|e| {
         if !opts.show_all && e.name.starts_with('.') {
             return false;
@@ -1267,15 +1271,14 @@ async fn tree_walk_text_streaming(
         } else {
             ent.name.as_str()
         };
-        let decorated = tree_decorate(ctx, &child_vfs, shown_name, ent_ft, opts);
         if opts.no_indent {
-            out.push_str(&decorated);
+            write_tree_decorated(ctx, &child_vfs, shown_name, ent_ft, opts, out);
             out.push('\n');
         } else {
             let connector = if is_last { "└── " } else { "├── " };
             out.push_str(&prefix);
             out.push_str(connector);
-            out.push_str(&decorated);
+            write_tree_decorated(ctx, &child_vfs, shown_name, ent_ft, opts, out);
             out.push('\n');
         }
 
@@ -1429,7 +1432,7 @@ pub(crate) async fn run_tree(
         let mut arr = Vec::new();
         for t in &targets {
             let full = resolve_path(&ctx.cwd, t);
-            let st = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.stat(&full));
+            let st = crate::vfs_stat(&ctx.vfs, &full);
             if st.is_ok_and(|s| s.file_type == FileType::Dir) {
                 arr.push(tree_walk_json(
                     ctx,

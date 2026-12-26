@@ -475,9 +475,9 @@ fn is_mountable_os_path(path: &str) -> bool {
 }
 
 /// Collect active session mounts, `$HOME`, `/usr/lib/nanocell`, and user-created non-OS
-/// top-level VFS directories that should be mirrored into the Wasm-Linux guest via 9P2000.L.
-pub(crate) fn collect_os_extra_mounts(
-    mount_root: &Arc<VfsRwLock<MountVfs>>,
+/// top-level VFS directories using an already-locked [`MountVfs`].
+pub(crate) fn collect_os_extra_mounts_locked(
+    root: &mut MountVfs,
     mounts: &[MountInfo],
     work_dir: &str,
     mount_path: &str,
@@ -513,9 +513,7 @@ pub(crate) fn collect_os_extra_mounts(
         push_one_to_one(gp, &mut seen, &mut out);
     }
 
-    if work_dir == mount_path
-        && let Ok(mut root) = mount_root.lock()
-    {
+    if work_dir == mount_path {
         if is_mountable_os_path(home_dir) && root.exists(home_dir) {
             push_one_to_one(home_dir, &mut seen, &mut out);
         }
@@ -553,6 +551,50 @@ pub(crate) fn collect_os_extra_mounts(
                 }
                 push_one_to_one(&top, &mut seen, &mut out);
             }
+        }
+    }
+    out
+}
+
+/// Collect active session mounts, `$HOME`, `/usr/lib/nanocell`, and user-created non-OS
+/// top-level VFS directories that should be mirrored into the Wasm-Linux guest via 9P2000.L.
+#[allow(dead_code)]
+pub(crate) fn collect_os_extra_mounts(
+    mount_root: &Arc<VfsRwLock<MountVfs>>,
+    mounts: &[MountInfo],
+    work_dir: &str,
+    mount_path: &str,
+    home_dir: &str,
+    ptc_tools_dir: &str,
+) -> Vec<(String, String)> {
+    if work_dir == "/" {
+        return Vec::new();
+    }
+    if let Ok(mut root) = mount_root.lock() {
+        return collect_os_extra_mounts_locked(
+            &mut root,
+            mounts,
+            work_dir,
+            mount_path,
+            home_dir,
+            ptc_tools_dir,
+        );
+    }
+    let work_prefix = format!("{work_dir}/");
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for m in mounts {
+        let gp = m.guest_path.as_str();
+        if gp == ptc_tools_dir
+            || gp == work_dir
+            || gp.starts_with(&work_prefix)
+            || gp == "/usr/bin"
+            || !is_mountable_os_path(gp)
+        {
+            continue;
+        }
+        if seen.insert(gp.to_string()) {
+            out.push((gp.to_string(), gp.to_string()));
         }
     }
     out

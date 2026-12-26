@@ -675,7 +675,11 @@ pub async fn run_child_component(
             dev_io,
             device_policy: ctx.device_policy.clone(),
             cwd: ctx.cwd.clone(),
-            env: ctx.env.clone(),
+            env: if resolved.uses_initial_cwd {
+                Vec::new()
+            } else {
+                ctx.env.clone()
+            },
             max_open_handles: ctx.max_open_handles,
             single_root_preopen: resolved.uses_initial_cwd,
             network_policy: Arc::clone(&ctx.network_policy),
@@ -715,7 +719,7 @@ pub struct EngineRegistry {
     cache: AotCache,
     child_linker: Arc<Linker<ChildState>>,
     http_child_linker: Arc<Linker<ChildState>>,
-    entries: RwLock<HashMap<String, BinarySpec>>,
+    entries: RwLock<HashMap<String, Arc<BinarySpec>>>,
 }
 
 impl EngineRegistry {
@@ -821,10 +825,10 @@ impl EngineRegistry {
     ) {
         crate::write_or_recover(&self.entries).insert(
             cmd_name.to_string(),
-            BinarySpec::NativeCommand {
+            Arc::new(BinarySpec::NativeCommand {
                 handler,
                 name: name.into(),
-            },
+            }),
         );
     }
 
@@ -851,11 +855,11 @@ impl EngineRegistry {
             let argv_prefix = custom_prefix.clone().unwrap_or_else(|| vec![name.clone()]);
             g.insert(
                 name,
-                BinarySpec::Direct {
+                Arc::new(BinarySpec::Direct {
                     pre: Arc::clone(&lazy),
                     argv_prefix,
                     component_name: comp_name.clone(),
-                },
+                }),
             );
         }
     }
@@ -935,18 +939,21 @@ impl EngineRegistry {
         // 0. Fast native Rust builtins (0 Wasm instantiation overhead, exact GNU/POSIX parity)
         for &(name, kind) in ALL_NATIVE_BUILTIN_SPECS {
             g.entry(name.to_string())
-                .or_insert(BinarySpec::NativeBuiltin(kind));
+                .or_insert_with(|| Arc::new(BinarySpec::NativeBuiltin(kind)));
         }
         g.entry("grep".to_string())
-            .or_insert(BinarySpec::GrepBuiltin);
-        g.entry("env".to_string()).or_insert(BinarySpec::EnvBuiltin);
+            .or_insert_with(|| Arc::new(BinarySpec::GrepBuiltin));
+        g.entry("env".to_string())
+            .or_insert_with(|| Arc::new(BinarySpec::EnvBuiltin));
         g.entry("timeout".to_string())
-            .or_insert(BinarySpec::TimeoutBuiltin);
-        g.entry("xargs".to_string()).or_insert(BinarySpec::XargsBuiltin);
-        g.entry("which".to_string()).or_insert(BinarySpec::WhichBuiltin);
+            .or_insert_with(|| Arc::new(BinarySpec::TimeoutBuiltin));
+        g.entry("xargs".to_string())
+            .or_insert_with(|| Arc::new(BinarySpec::XargsBuiltin));
+        g.entry("which".to_string())
+            .or_insert_with(|| Arc::new(BinarySpec::WhichBuiltin));
         for shell_name in ["sh", "bash", "brush"] {
             g.entry(shell_name.to_string())
-                .or_insert(BinarySpec::ShellBuiltin);
+                .or_insert_with(|| Arc::new(BinarySpec::ShellBuiltin));
         }
 
         // 1. Prefer declarative manifest self-discovery (`nanocell-toolbox.toml` or
@@ -964,7 +971,7 @@ impl EngineRegistry {
                 };
                 if comp.file == "rg.wasm" {
                     g.entry("rg".to_string())
-                        .or_insert_with(|| BinarySpec::RgWrapper { rg_pre: pre });
+                        .or_insert_with(|| Arc::new(BinarySpec::RgWrapper { rg_pre: pre }));
                     continue;
                 }
                 for cmd in comp.commands.iter().chain(comp.aliases.iter()) {
@@ -972,10 +979,12 @@ impl EngineRegistry {
                         Some(argv0) => vec![argv0.clone(), cmd.clone()],
                         None => vec![cmd.clone()],
                     };
-                    g.entry(cmd.clone()).or_insert_with(|| BinarySpec::Direct {
-                        pre: Arc::clone(&pre),
-                        argv_prefix,
-                        component_name: comp.component_name.clone(),
+                    g.entry(cmd.clone()).or_insert_with(|| {
+                        Arc::new(BinarySpec::Direct {
+                            pre: Arc::clone(&pre),
+                            argv_prefix,
+                            component_name: comp.component_name.clone(),
+                        })
                     });
                 }
             }
@@ -995,7 +1004,7 @@ impl EngineRegistry {
             };
             if spec.file == "rg.wasm" {
                 g.entry("rg".to_string())
-                    .or_insert_with(|| BinarySpec::RgWrapper { rg_pre: pre });
+                    .or_insert_with(|| Arc::new(BinarySpec::RgWrapper { rg_pre: pre }));
                 continue;
             }
             for &cmd in spec.commands {
@@ -1003,10 +1012,12 @@ impl EngineRegistry {
                     Some(argv0) => vec![argv0.to_string(), cmd.to_string()],
                     None => vec![cmd.to_string()],
                 };
-                g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
-                    pre: Arc::clone(&pre),
-                    argv_prefix,
-                    component_name: spec.component_name.to_string(),
+                g.entry(cmd.to_string()).or_insert_with(|| {
+                    Arc::new(BinarySpec::Direct {
+                        pre: Arc::clone(&pre),
+                        argv_prefix,
+                        component_name: spec.component_name.to_string(),
+                    })
                 });
             }
         }
@@ -1014,8 +1025,14 @@ impl EngineRegistry {
         Ok(Vec::new())
     }
 
+    pub(crate) fn get_arc(&self, cmd_name: &str) -> Option<Arc<BinarySpec>> {
+        crate::read_or_recover(&self.entries)
+            .get(cmd_name)
+            .map(Arc::clone)
+    }
+
     pub fn get(&self, cmd_name: &str) -> Option<BinarySpec> {
-        crate::read_or_recover(&self.entries).get(cmd_name).cloned()
+        self.get_arc(cmd_name).map(|arc| (*arc).clone())
     }
 
     pub fn has(&self, cmd_name: &str) -> bool {
